@@ -3190,6 +3190,7 @@ async function loadHistory(forSessionId = state.sessionId) {
     // 再建容器，保证过程记录紧跟该回复，而不是留在执行期间的原位置；
     // 匹配不到回复的（如执行被中断）按原时间位置渲染
     const pendingPerms = new Map(); // key: character|messageId -> permission/thinking records[]
+    const processHosts = new Map();
     const permKey = (character, messageId) => `${character}|${messageId}`;
     const activeKeys = new Set(activeThinkingList.map((t) => permKey(t.character, t.messageId)));
     // 快照 active 且回复已落盘的 key：恢复标记而不是新建空 thinking
@@ -3240,6 +3241,8 @@ async function loadHistory(forSessionId = state.sessionId) {
           attachThinkingToReply(msg.character, msg.replyTo, state.messageElements[msg.id]);
         }
         if (msg.replyTo) {
+          const key = permKey(msg.character, msg.replyTo);
+          if (!processHosts.has(key)) processHosts.set(key, state.messageElements[msg.id]);
           state.replyByThinking[permKey(msg.character, msg.replyTo)] = msg.id;
           renderFileDiffDirectory(msg.character, msg.replyTo, state.messageElements[msg.id]);
           clearDiffDirFallback(msg.character, msg.replyTo, state.messageElements[msg.id]);
@@ -3256,7 +3259,11 @@ async function loadHistory(forSessionId = state.sessionId) {
         flushPerms(msg.character, msg.replyTo);
         const errorEl = appendErrorMessage(msg.character, msg.error, msg.timestamp);
         // 执行记录嵌入错误气泡内部（replyTo 即对应 thinking 的 messageId）
-        if (msg.replyTo) attachThinkingToReply(msg.character, msg.replyTo, errorEl);
+        if (msg.replyTo) {
+          const key = permKey(msg.character, msg.replyTo);
+          if (!processHosts.has(key)) processHosts.set(key, errorEl);
+          attachThinkingToReply(msg.character, msg.replyTo, errorEl);
+        }
         // 出错/被终止且没有回复的轮次同样展示已记录的文件修改目录；
         // 已有回复（回复落盘后 invoke 才失败）时目录仍由回复承载，不重复渲染
         if (msg.replyTo && !state.replyByThinking[permKey(msg.character, msg.replyTo)]) {
@@ -3272,7 +3279,11 @@ async function loadHistory(forSessionId = state.sessionId) {
           state.permRequestIndex[msg.requestId] = { ...msg, approved: msg.status === "allow" };
         }
         const key = permKey(msg.character, msg.messageId);
-        if (replyKeys.has(key)) {
+        if (processHosts.has(key)) {
+          const container = showArchivedThinking(msg.character, msg.messageId, msg.timestamp);
+          appendPermRecord(container, msg);
+          attachThinkingToReply(msg.character, msg.messageId, processHosts.get(key));
+        } else if (replyKeys.has(key)) {
           // 有绑定回复：暂存，等渲染到该回复时再建容器
           if (!pendingPerms.has(key)) pendingPerms.set(key, []);
           pendingPerms.get(key).push(msg);
@@ -3287,7 +3298,11 @@ async function loadHistory(forSessionId = state.sessionId) {
         }
       } else if (msg.role === "thinking") {
         const key = permKey(msg.character, msg.messageId);
-        if (replyKeys.has(key)) {
+        if (processHosts.has(key)) {
+          const container = showArchivedThinking(msg.character, msg.messageId, msg.timestamp);
+          appendThinkingContent(container, msg);
+          attachThinkingToReply(msg.character, msg.messageId, processHosts.get(key));
+        } else if (replyKeys.has(key)) {
           if (!pendingPerms.has(key)) pendingPerms.set(key, []);
           pendingPerms.get(key).push(msg);
         } else if (activeKeys.has(key)) {
@@ -4080,6 +4095,7 @@ function showCreateRoleModal() {
           <option value="trae">trae</option>
           <option value="codex">codex</option>
           <option value="qodercn">qodercn</option>
+          <option value="qwen">qwen</option>
           <option value="dsh">dsh</option>
           <option value="kimi">kimi</option>
         </select></label>
@@ -4160,6 +4176,7 @@ function getCharClass(character) {
   if (cli === "trae") return "qijige";
   if (cli === "codex") return "yyf";
   if (cli === "qodercn") return "qodercn";
+  if (cli === "qwen") return "qwen";
   if (cli === "dsh") return "dsh";
   if (cli === "kimi") return "kimi";
   return "faker";

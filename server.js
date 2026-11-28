@@ -460,6 +460,18 @@ app.use(createAccessGate(access));
 app.use("/api/tool-result", express.json({ limit: "100mb" }));
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
+// Markdown 使用同源浏览器资源，仅提供页面用到的文件。
+const markdownAssets = {
+  "marked.js": ["marked", "lib", "marked.umd.js"],
+  "marked-highlight.js": ["marked-highlight", "lib", "index.umd.js"],
+  "purify.js": ["dompurify", "dist", "purify.min.js"],
+  "github-dark.css": ["@highlightjs", "cdn-assets", "styles", "github-dark.min.css"],
+  "highlight.js": ["@highlightjs", "cdn-assets", "highlight.min.js"],
+};
+for (const [name, segments] of Object.entries(markdownAssets)) {
+  const assetPath = path.join(__dirname, "node_modules", ...segments);
+  app.get(`/vendor/${name}`, (_req, res) => res.sendFile(assetPath));
+}
 // Mermaid 前端库：只开放 dist 目录（浏览器按需 import ESM 主文件及其内部 chunks），
 // 路由注册在门禁之后，不公开整个 node_modules
 app.use("/vendor/mermaid", express.static(path.join(__dirname, "node_modules", "mermaid", "dist")));
@@ -1606,7 +1618,7 @@ function getSkillBindings(skillId) {
 
 function buildSkillDecision(sessionId, prompt, character) {
   const roleConfig = getRoleConfig(character);
-  const supportsPermissionTool = ["claude", "trae", "codex", "qodercn", "dsh", "kimi"].includes(roleConfig?.cli || "");
+  const supportsPermissionTool = ["claude", "trae", "codex", "qodercn", "qwen", "dsh", "kimi"].includes(roleConfig?.cli || "");
   const skillDecision = resolveRequestSkills({
     prompt,
     character,

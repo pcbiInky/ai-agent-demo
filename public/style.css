@@ -1896,6 +1896,19 @@ html, body {
 .message.qodercn .thinking-scroll-area { background: var(--qodercn-bg); }
 .hint-chip.qodercn { color: var(--qodercn-accent); border-color: var(--qodercn-accent); }
 
+/* ── Qwen Code CLI 角色配色 ─────────────────── */
+:root {
+  --qwen-bg: #e5f5f2;
+  --qwen-accent: #16766e;
+  --qwen-name: #105b55;
+}
+
+.avatar.qwen { background: var(--qwen-accent); }
+.character-name.qwen { color: var(--qwen-name); }
+.message.qwen .bubble { background: var(--qwen-bg); border-bottom-left-radius: 4px; }
+.message.qwen .thinking-scroll-area { background: var(--qwen-bg); }
+.hint-chip.qwen { color: var(--qwen-accent); border-color: var(--qwen-accent); }
+
 /* ── 消息内文件修改 Diff 目录 ─────────────────────────── */
 .file-diff-dir {
   margin-top: 8px;

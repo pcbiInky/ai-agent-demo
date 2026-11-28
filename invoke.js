@@ -46,6 +46,11 @@ function parseClaudeJsonEvent(event, onText, onMeta, onRuntimeEvent) {
   }
 }
 
+function parseQwenJsonEvent(event, onText, onMeta, onRuntimeEvent) {
+  if (event?.session_id) onMeta({ sessionId: event.session_id });
+  parseClaudeJsonEvent(event, onText, onMeta, onRuntimeEvent);
+}
+
 function parseQoderCnJsonEvent(event, onText, onMeta, onRuntimeEvent) {
   if (event?.type === "system" && event.subtype === "init" && event.session_id) {
     onMeta?.({ sessionId: event.session_id });
@@ -205,6 +210,21 @@ const CLI_CONFIG = {
     supportsPermissionTool: true,
     permissionStyle: "qodercn-mcp-config-file",
   },
+  qwen: {
+    command: process.env.QWEN_CLI_COMMAND || "qwen",
+    extraArgs: ["--output-format", "stream-json"],
+    parse: (stdout, onText, onMeta, onRuntimeEvent) => {
+      const rl = createInterface({ input: stdout, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        let event;
+        try { event = JSON.parse(line); } catch { return; }
+        parseQwenJsonEvent(event, onText, onMeta, onRuntimeEvent);
+      });
+    },
+    supportsSystemPrompt: true,
+    supportsPermissionTool: true,
+    permissionStyle: "qwen-mcp-config-file",
+  },
   dsh: {
     command: process.env.DSH_CLI_COMMAND || "dsh",
     extraArgs: [],
@@ -248,6 +268,13 @@ const MCP_TOOL_NAMES = [
   "mcp__permission__SendMessage",
 ];
 
+const QWEN_BUILTIN_TOOLS = [
+  "exec", "run_shell_command", "monitor", "read_file", "write_file", "edit",
+  "list_directory", "glob", "grep_search", "notebook_edit", "web_fetch", "web_search",
+  "save_memory", "manage_memory", "agent", "create_sub_session", "workflow",
+  "cron_create", "loop_wakeup", "enter_worktree", "exit_worktree", "send_message",
+];
+
 // Trae CLI: 内置工具名列表（需要通过 --disallowed-tool 禁用）
 const TRAE_BUILTIN_TOOLS = [
   "Bash", "BashOutput", "KillShell",
@@ -257,16 +284,20 @@ const TRAE_BUILTIN_TOOLS = [
 
 const TRAE_CONFIG_PATH = path.join(os.homedir(), ".trae", "trae_cli.yaml");
 
-function buildMcpHint({ requiresToolSearch = false } = {}) {
+function buildMcpHint({ requiresToolSearch = false, qwenToolSearch = false } = {}) {
   const toolSearchProtocol = requiresToolSearch
     ? "0.新版 Codex 会延迟暴露 MCP 工具。本轮第一个工具动作必须调用 tool_search 搜索 `permission SendMessage`；需要其他 permission 工具时也先搜索 `permission <工具名>`。即使你暂时看不到 mcp__permission__*，也不能回答 TOOL_MISSING 或断言工具不存在；必须先用 tool_search 激活/发现工具，然后再调用 mcp__permission__SendMessage。\n"
     : "";
   const progressMessageProtocol = requiresToolSearch
     ? "5.执行过程中，输出简短的过程 message，只描述接下来要做什么。宿主会把这类 agent_message 显示为 Thinking；它不算第2条所说的最终对外回复，无需调用 SendMessage。最终正文仍只能通过 SendMessage 发送。\n"
     : "";
+  const qwenToolSearchProtocol = qwenToolSearch
+    ? "0.Qwen 可能延迟加载 MCP 工具。如果没有直接看到所需的 permission 工具，先通过 tool_search 搜索完整的工具名，再通过 tool_call 调用搜索结果中的工具。tool_search 和 tool_call 仅用于发现和调用 permission 工具。\n"
+    : "";
 
   return "\n\n【最重要协议】\n" +
     toolSearchProtocol +
+    qwenToolSearchProtocol +
     "1.你只能使用 mcp__permission__* 工具，不要尝试内置工具。\n" +
     "2.当你准备对外回复时，只能调用 mcp__permission__SendMessage 发送消息；禁止直接输出最终正文。\n" +
     "SendMessage 成功后，本轮立即结束，只能调用一次SendMessage。\n" +
@@ -357,6 +388,7 @@ function buildPerInvokePermissionOverrides(permissionConfig) {
     "-c", `mcp_servers.permission.type=${toTomlString(permissionConfig.type)}`,
     "-c", `mcp_servers.permission.command=${toTomlString(permissionConfig.command)}`,
     "-c", `mcp_servers.permission.args=${toTomlStringArray(permissionConfig.args)}`,
+    "-c", 'mcp_servers.permission.tools.SendMessage.approval_mode="approve"',
     "-c", `mcp_servers.permission.env.PERMISSION_SERVER_PORT=${toTomlString(permissionConfig.env.PERMISSION_SERVER_PORT)}`,
     "-c", `mcp_servers.permission.env.PERMISSION_BROWSER_SESSION=${toTomlString(permissionConfig.env.PERMISSION_BROWSER_SESSION)}`,
     "-c", `mcp_servers.permission.env.PERMISSION_CHARACTER=${toTomlString(permissionConfig.env.PERMISSION_CHARACTER)}`,
@@ -443,6 +475,25 @@ function preparePermissionTransport(cli, { browserSessionId, character = "", wor
         "--strict-mcp-config",
         "--tools", "",
         ...MCP_TOOL_NAMES.flatMap((name) => ["--allowed-tools", name]),
+      ],
+      cleanupPaths: [tmpMcpConfig],
+    };
+  }
+
+  if (config.permissionStyle === "qwen-mcp-config-file") {
+    const tmpMcpConfig = path.join(os.tmpdir(), `mcp-qwen-perm-${randomUUID()}.json`);
+    fs.writeFileSync(tmpMcpConfig, JSON.stringify({
+      mcpServers: {
+        permission: { ...permissionConfig, command: process.execPath, trust: true },
+      },
+    }), { mode: 0o600, flag: "wx" });
+    return {
+      args: [
+        "--mcp-config", tmpMcpConfig,
+        "--allowed-mcp-server-names", "permission",
+        "--approval-mode", "default",
+        "--allowed-tools", MCP_TOOL_NAMES.join(","),
+        "--exclude-tools", QWEN_BUILTIN_TOOLS.join(","),
       ],
       cleanupPaths: [tmpMcpConfig],
     };
@@ -545,7 +596,7 @@ function cleanupMcpRegistrations() {
 
 /**
  * 调用指定的 AI CLI，返回回复文本和 sessionId
- * @param {"claude" | "trae" | "codex" | "qodercn" | "dsh" | "kimi"} cli - CLI 名称
+ * @param {"claude" | "trae" | "codex" | "qodercn" | "qwen" | "dsh" | "kimi"} cli - CLI 名称
  * @param {string} prompt - 提问内容
  * @param {string} [sessionId] - 可选，传入则继续上次对话；不传则创建新会话
  * @param {object} [options]
@@ -581,7 +632,7 @@ function invoke(cli, prompt, sessionId, options = {}) {
 
   // MCP 工具代理提示：告知模型必须使用 MCP Server 提供的工具
   const mcpHint = (config.supportsPermissionTool && browserSessionId)
-    ? buildMcpHint({ requiresToolSearch: cli === "codex" })
+    ? buildMcpHint({ requiresToolSearch: cli === "codex", qwenToolSearch: cli === "qwen" })
     : null;
 
   // Skill 注入：只消费请求入口已经决策好的 skillDecision
@@ -644,7 +695,7 @@ function invoke(cli, prompt, sessionId, options = {}) {
   if (model) {
     if (cli === "trae") {
       args.push("-c", `model.name=${model}`);
-    } else if (cli === "qodercn") {
+    } else if (cli === "qodercn" || cli === "qwen") {
       args.push("--model", model);
     }
     // claude / codex 暂不支持运行时模型切换，预留扩展位
@@ -779,7 +830,12 @@ function invoke(cli, prompt, sessionId, options = {}) {
     let lastActivity = Date.now();
     const markActive = () => { lastActivity = Date.now(); };
     child.stdout.on("data", markActive);
-    child.stderr.on("data", markActive);
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      markActive();
+      stderr += chunk;
+      process.stderr.write(chunk);
+    });
 
     // 定时检查是否超时：先 SIGTERM 优雅终止（整棵进程树），5 秒后兜底 SIGKILL
     let killTimer = null;
@@ -802,10 +858,6 @@ function invoke(cli, prompt, sessionId, options = {}) {
       if (meta?.sessionId) reportedSessionId = meta.sessionId;
     }, onRuntimeEvent);
 
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString();
-    });
-
     const cleanupPermissionArtifacts = () => {
       while (cleanupPaths.length > 0) {
         const filePath = cleanupPaths.pop();
@@ -819,9 +871,8 @@ function invoke(cli, prompt, sessionId, options = {}) {
       clearTimeout(killTimer);
       cleanupPermissionArtifacts();
       const errorMsg = `启动 ${config.command} 失败: ${err.message}`;
-      if (stderr) {
+      if (result) {
         console.error(`\n=== 错误详情 ===`);
-        console.error(`stderr: ${stderr}`);
         console.error(`stdout: ${result}`);
         console.error(`==================`);
       }
@@ -894,7 +945,6 @@ function invoke(cli, prompt, sessionId, options = {}) {
       } else if (code !== 0) {
         const errorMsg = `${config.command} 退出码 ${code}`;
         console.error(`\n=== 错误详情 ===`);
-        console.error(`stderr: ${stderr}`);
         console.error(`stdout: ${result}`);
         console.error(`==================`);
         const err = new Error(errorMsg);
@@ -932,13 +982,13 @@ module.exports = {
 };
 
 // 直接运行:
-//   node invoke.js <claude|trae|codex|qodercn|dsh|kimi> "你的问题"                              — 新会话
-//   node invoke.js <claude|trae|codex|qodercn|dsh|kimi> "你的问题" <sessionId>                  — 继续对话
-//   node invoke.js <claude|trae|codex|qodercn|dsh|kimi> "你的问题" <sessionId> '{"timeoutMs":600000}' — 带选项
+//   node invoke.js <cli> "你的问题"                              — 新会话
+//   node invoke.js <cli> "你的问题" <sessionId>                  — 继续对话
+//   node invoke.js <cli> "你的问题" <sessionId> '{"timeoutMs":600000}' — 带选项
 if (require.main === module) {
   const [cli, prompt, sessionId, optionsStr] = process.argv.slice(2);
   if (!cli || !prompt) {
-    console.error('用法: node invoke.js <claude|trae|codex|qodercn|dsh|kimi> "你的问题" [sessionId] [options]');
+    console.error(`用法: node invoke.js <${Object.keys(CLI_CONFIG).join("|")}> "你的问题" [sessionId] [options]`);
     console.error('示例:');
     console.error('  node invoke.js claude "你好"');
     console.error('  node invoke.js claude "你好" "session-id-123"');

@@ -50,6 +50,7 @@ const sessions = {
       { id: "c1", role: "assistant", character: "YYF", text: "@晔晔 来看一下", replyTo: "m1", timestamp: 6, aiMentions: ["晔晔"], threadId: "t1" },
       { id: "pc1", role: "permission", requestId: "reqc1", character: "晔晔", toolName: "Bash", input: { command: "chain-cmd" }, timestamp: 7, messageId: "c1", status: "allow" },
       { id: "d2", role: "assistant", character: "晔晔", text: "晔晔的链式回复", replyTo: "c1", timestamp: 8, aiMentions: [], threadId: "t1", depth: 1 },
+      { id: "th-late", role: "thinking", character: "YYF", text: "Late process record.", timestamp: 9, messageId: "m1" },
     ],
     lastSeq: 5,
     activeThinking: [{ character: "YYF", messageId: "m1" }],
@@ -189,6 +190,7 @@ const waitFor = async (fn, n = 80) => {
     assert(!!mainThinking, "主线回复的过程记录包含 Thinking 折叠");
     assert(!!mainThinking && !mainThinking.open, "历史 Thinking 默认折叠");
     assert(!!mainThinking && mainThinking.textContent.includes("先检查现有实现。"), "历史 Thinking 内容恢复正确");
+    assert(mainThinking?.textContent.includes("Late process record."), "Late Thinking is embedded in its original reply");
 
     // ── thread 深层回复同 key：同样不新建空 thinking，也不重复显示顶部标记 ──
     const deepReply = document.querySelector('[data-msg-id="d1"]');

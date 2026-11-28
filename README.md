@@ -18,9 +18,20 @@ npm.cmd start
 
 默认访问 `http://127.0.0.1:3000`。如需使用其他端口，启动前执行 `$env:PORT = '8080'`。
 
+- 安装依赖后，消息 Markdown、代码高亮和 Mermaid 由浏览器使用应用自身提供的资源渲染，无需访问外部 CDN。
 - Bash 工具保留 Bash 语法，并自动在 Git for Windows 安装目录中查找 Git Bash。也可用 `$env:GIT_BASH_PATH` 指定 `bash.exe` 的完整路径。
 - Office MCP 需要 Python 3。在 PowerShell 中执行 `python -m pip install -r python/requirements.txt`。使用虚拟环境或单独的 Python 安装时，可将 `$env:OFFICE_PYTHON` 设为相应 `python.exe` 的完整路径，并使用同一个解释器安装依赖。
 - 在 Windows 上安装并登录所选角色使用的 CLI，确保其可执行文件或 npm 启动脚本在 `PATH` 中。
+
+## Qwen Code
+
+安装并配置 Qwen Code。Windows PowerShell 可用 `npm.cmd install -g @qwen-code/qwen-code`，安装后运行 `qwen.cmd` 完成登录或模型配置。服务启动后，在新增或编辑角色时选择 `qwen`。角色的 Model 字段可选，留空时使用 Qwen Code 自己的模型配置。
+
+本项目使用 `qwen -p ... --output-format stream-json` 调用 Qwen Code，后续轮次按会话 ID 恢复。网页回复和工具审批沿用应用的 `permission` MCP 服务。若 CLI 未加入 `PATH`，可在服务启动前用 `QWEN_CLI_COMMAND` 指定可执行文件或 Node.js 入口路径。
+
+```powershell
+node invoke.js qwen "用一句话介绍你自己"
+```
 
 ## 跨设备访问
 
