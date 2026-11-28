@@ -1177,7 +1177,6 @@ function getPermBrief(toolName, input) {
   if (toolName === "Write" && input?.file_path) return input.file_path;
   if (toolName === "Glob" && input?.pattern) return input.pattern;
   if (toolName === "Grep" && input?.pattern) return input.pattern;
-  if (toolName === "WebFetch" && input?.url) return input.url;
   if (toolName === "WebSearch" && input?.query) return input.query;
   return JSON.stringify(input || {}).slice(0, 80);
 }
@@ -1192,7 +1191,6 @@ function getPermIntent(toolName, input) {
   if (toolName === "Write") return "创建/覆盖文件";
   if (toolName === "Glob") return "搜索匹配文件";
   if (toolName === "Grep") return "在文件中搜索内容";
-  if (toolName === "WebFetch") return "获取网页内容";
   if (toolName === "WebSearch") return "搜索网页";
   return "执行工具操作";
 }
@@ -2525,6 +2523,9 @@ function renderCharStatuses() {
     const cliLabel = member.model ? `${member.cli} · ${member.model}` : member.cli;
     const usageWindows = getUsageWindows(member, metrics);
     const contextTokens = metrics.contextTokens ?? null;
+    const contextWindow = member.cli === "codex" && metrics.modelContextWindow > 0
+      ? metrics.modelContextWindow
+      : member.contextWindow;
 
     const usageSection = usageWindows.length > 0 ? `
       <div class="role-card-metrics">
@@ -2536,7 +2537,7 @@ function renderCharStatuses() {
       ? ""
       : `
       <div class="role-card-footer">
-        ${renderCtxBar(contextTokens, member.contextWindow)}
+        ${renderCtxBar(contextTokens, contextWindow)}
       </div>
     `;
 

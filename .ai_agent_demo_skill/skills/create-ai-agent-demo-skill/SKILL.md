@@ -91,7 +91,7 @@ type: behavior | tooling | global_constraint
 
 ## 可用的 MCP 工具名
 
-tooling 类 Skill 可引用的工具：Bash, Read, Edit, Write, Glob, Grep, WebFetch, WebSearch, NotebookEdit
+tooling 类 Skill 可引用的工具：Bash, Read, Edit, Write, Glob, Grep, WebSearch, NotebookEdit
 
 ## 发布流程
 

@@ -20,6 +20,7 @@ npm.cmd start
 
 - 安装依赖后，消息 Markdown、代码高亮和 Mermaid 由浏览器使用应用自身提供的资源渲染，无需访问外部 CDN。
 - Bash 工具保留 Bash 语法，并自动在 Git for Windows 安装目录中查找 Git Bash。也可用 `$env:GIT_BASH_PATH` 指定 `bash.exe` 的完整路径。
+- Grep 工具需要 PATH 中的 `rg`（ripgrep）。
 - Office MCP 需要 Python 3。在 PowerShell 中执行 `python -m pip install -r python/requirements.txt`。使用虚拟环境或单独的 Python 安装时，可将 `$env:OFFICE_PYTHON` 设为相应 `python.exe` 的完整路径，并使用同一个解释器安装依赖。
 - 在 Windows 上安装并登录所选角色使用的 CLI，确保其可执行文件或 npm 启动脚本在 `PATH` 中。
 

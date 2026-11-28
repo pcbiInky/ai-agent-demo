@@ -209,7 +209,7 @@ const roleRuntimeMetrics = new Map();
 const recentSkillTraces = new Map();
 const MAX_SKILL_TRACE_PER_SESSION = 20;
 
-const { isSafeBashCommand, shouldAutoAllowPermissionAsync } = require("./safe-command");
+const { isSafeBashCommand, shouldAutoAllowPermission } = require("./safe-command");
 
 // ── 聊天室成员追踪（委托到 sessionStore）──────────────────
 function addSessionMember(sessionId, character) {
@@ -704,7 +704,7 @@ function emitSSE(sessionId, event, data) {
 // ── 角色运行时指标更新 ────────────────────────────────────
 function updateRoleRuntimeMetrics(sessionId, roleId, patch) {
   const key = `${sessionId}:${roleId}`;
-  const existing = roleRuntimeMetrics.get(key) || {};
+  const existing = roleRuntimeMetrics.get(key) || sessionStore.getMemberRuntimeMetrics(sessionId, roleId) || {};
   const role = roleStore.getRoleById(roleId);
   const effectivePatch = role?.cli === "qodercn"
     ? mergeQodercnContextMetrics(existing, patch)
@@ -750,11 +750,15 @@ async function refreshSessionRoleMetrics(sessionId) {
 // 长轮询：MCP server POST 权限请求 → 存入 pending → SSE 通知前端 → 等待用户响应
 const PERMISSION_TIMEOUT_MS = 120_000; // 120 秒用户无操作则自动拒绝
 
-app.post("/api/permission-request", async (req, res) => {
+app.post("/api/permission-request", (req, res) => {
   const { toolName, toolUseId, input, browserSessionId, character, timestamp } = req.body;
 
   if (!toolUseId || !browserSessionId) {
     return res.status(400).json({ behavior: "deny", message: "缺少必要参数" });
+  }
+
+  if (/^(?:mcp__permission__)?web_?fetch$/i.test(String(toolName))) {
+    return res.status(403).json({ behavior: "deny", message: "该工具已停用" });
   }
 
   const requestId = toolUseId; // 使用 tool_use_id 作为唯一标识
@@ -769,7 +773,7 @@ app.post("/api/permission-request", async (req, res) => {
     workingDirectory: sessionStore.readSession(browserSessionId)?.workingDirectory || "",
   };
 
-  if (await shouldAutoAllowPermissionAsync(toolName, input, permContext)) {
+  if (shouldAutoAllowPermission(toolName, input, permContext)) {
     console.log(`[权限自动通过] ${toolName} (${requestId})`);
     // 存储审批记录（供 /api/mcp-send-message、/api/web-search 校验身份与输入）
     storeApproval(requestId, browserSessionId, character, toolName, thinkingMessageId, input);
@@ -2133,7 +2137,7 @@ function closeServer() {
 const MCP_TOOL_NAMES = [
   "mcp__permission__Bash", "mcp__permission__Read", "mcp__permission__Edit",
   "mcp__permission__Write", "mcp__permission__Glob", "mcp__permission__Grep",
-  "mcp__permission__WebFetch", "mcp__permission__WebSearch", "mcp__permission__NotebookEdit",
+  "mcp__permission__WebSearch", "mcp__permission__NotebookEdit",
 ];
 const { errors: skillErrors } = loadSkills({
   knownMcpTools: MCP_TOOL_NAMES,

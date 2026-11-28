@@ -131,6 +131,26 @@ __test.parseClaudeJsonEvent(
 assert(claudeRuntime.length === 1 && claudeRuntime[0].text === "分析问题", "Claude thinking block 转换为 thinking 运行时事件");
 assert(claudeText.join("") === "最终答案", "Claude text block 仍作为最终文本");
 
+const qwenRuntime = [];
+const parseQwen = (event) => __test.parseQwenJsonEvent(
+  event, () => {}, () => {}, (runtimeEvent) => qwenRuntime.push(runtimeEvent)
+);
+parseQwen({
+  type: "assistant",
+  session_id: "qwen-test",
+  parent_tool_use_id: null,
+  message: { usage: { input_tokens: 48000, cache_read_input_tokens: 30000, total_tokens: 50000 } },
+});
+parseQwen({ type: "assistant", parent_tool_use_id: "subagent", message: { usage: { input_tokens: 150000 } } });
+parseQwen({ type: "assistant", message: { usage: { input_tokens: 0 } } });
+parseQwen({ type: "result", usage: { input_tokens: 300000 } });
+parseQwen({ type: "assistant", message: { usage: { input_tokens: 16000 } } });
+assert(
+  qwenRuntime.map((event) => event.data.contextTokens).join(",") === "48000,16000"
+    && qwenRuntime[0].sessionId === "qwen-test",
+  "Qwen ctx 使用主助手本次请求的输入 token，并随压缩后的用量下降"
+);
+
 const qoderCnText = [];
 const qoderCnMeta = [];
 const qoderCnRuntime = [];

@@ -159,39 +159,26 @@ async function testPermissionRequestsPersistAndUpdateInHistory() {
   }
 }
 
-async function testPublicWebFetchAutoApproval() {
-  const sessionId = `webfetch-auto-${crypto.randomUUID()}`;
-  const requestId = `perm-${crypto.randomUUID()}`;
-  cleanupLog(sessionId);
-
-  const requestPromise = postJson("/api/permission-request", {
-    toolName: "WebFetch",
-    toolUseId: requestId,
-    input: { url: "https://93.184.216.34/docs", prompt: "summarize" },
-    browserSessionId: sessionId,
-    character: "YYF",
-    timestamp: Date.now(),
-  });
-
+async function testRemovedWebFetchIsDenied() {
+  const sessionId = `removed-tool-${crypto.randomUUID()}`;
   try {
-    const result = await Promise.race([
-      requestPromise,
-      sleep(500).then(() => null),
-    ]);
-
-    assert(result?.ok === true, "public WebFetch permission request returns immediately");
-    assert(result?.body?.behavior === "allow", "public WebFetch is auto-approved");
-
-    if (!result) {
-      await postJson("/api/permission-response", { requestId, behavior: "deny" });
-      await requestPromise;
-      return;
+    for (const toolName of ["WebFetch", "web_fetch", "mcp__permission__WebFetch"]) {
+      const requestId = `perm-${crypto.randomUUID()}`;
+      const request = postJson("/api/permission-request", {
+        toolName,
+        toolUseId: requestId,
+        input: { url: "https://example.com" },
+        browserSessionId: sessionId,
+        character: "YYF",
+      });
+      const result = await Promise.race([request, sleep(500).then(() => null)]);
+      assert(result?.status === 403 && result.body?.behavior === "deny", `${toolName} is denied immediately`);
+      if (!result) {
+        await postJson("/api/permission-response", { requestId, behavior: "deny" });
+        await request;
+      }
     }
-
-    const log = readLog(sessionId);
-    const entry = log.messages.find((msg) => msg.role === "permission" && msg.requestId === requestId);
-    assert(entry?.status === "allow", "public WebFetch auto-approval is persisted");
-    assert(entry?.toolName === "WebFetch", "public WebFetch history keeps the tool name");
+    assert(!fs.existsSync(logPath(sessionId)), "removed tool never enters the permission history");
   } finally {
     cleanupLog(sessionId);
   }
@@ -277,14 +264,14 @@ async function testSessionPendingApprovalCount() {
     }
 
     const autoResult = await postJson("/api/permission-request", {
-      toolName: "WebFetch",
+      toolName: "Read",
       toolUseId: autoRequestId,
-      input: { url: "https://93.184.216.34/docs", prompt: "summarize" },
+      input: { file_path: path.join(projectRoot, "package.json") },
       browserSessionId: sessionId,
       character: "YYF",
       timestamp: Date.now(),
     });
-    assert(autoResult.body?.behavior === "allow", "public WebFetch is auto-approved in approval count test");
+    assert(autoResult.body?.behavior === "allow", "Read is auto-approved in approval count test");
 
     const afterAuto = await getSessionSummary(sessionId);
     assert(afterAuto && afterAuto.pendingApprovalCount === 0, "auto-approved request never counts as pending approval");
@@ -308,7 +295,7 @@ async function main() {
 
   try {
     await testPermissionRequestsPersistAndUpdateInHistory();
-    await testPublicWebFetchAutoApproval();
+    await testRemovedWebFetchIsDenied();
     await testSessionPendingApprovalCount();
   } catch (err) {
     console.error(err.stack || err.message || String(err));

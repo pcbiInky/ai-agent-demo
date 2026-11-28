@@ -47,7 +47,19 @@ function parseClaudeJsonEvent(event, onText, onMeta, onRuntimeEvent) {
 }
 
 function parseQwenJsonEvent(event, onText, onMeta, onRuntimeEvent) {
-  if (event?.session_id) onMeta({ sessionId: event.session_id });
+  if (event?.session_id) onMeta?.({ sessionId: event.session_id });
+  if (event?.type === "assistant" && event.parent_tool_use_id == null) {
+    // assistant usage 是单次模型请求的用量。result usage 则可能汇总多次请求。
+    const contextTokens = event.message?.usage?.input_tokens;
+    if (Number.isFinite(contextTokens) && contextTokens > 0) {
+      onRuntimeEvent?.({
+        type: "metrics",
+        sessionId: event.session_id || null,
+        timestamp: Date.now(),
+        data: { supportsTokenUsage: true, contextTokens },
+      });
+    }
+  }
   parseClaudeJsonEvent(event, onText, onMeta, onRuntimeEvent);
 }
 
@@ -254,7 +266,7 @@ const CLI_CONFIG = {
 // permission-server.js 的绝对路径（用于生成临时 MCP 配置）
 const PERMISSION_SERVER_PATH = path.join(__dirname, "permission-server.js");
 
-// MCP 代理工具名列表（与 permission-server.js 注册的 10 个工具对应）
+// MCP 代理工具名列表（与 permission-server.js 的工具注册保持一致）
 const MCP_TOOL_NAMES = [
   "mcp__permission__Bash",
   "mcp__permission__Read",
@@ -262,7 +274,6 @@ const MCP_TOOL_NAMES = [
   "mcp__permission__Write",
   "mcp__permission__Glob",
   "mcp__permission__Grep",
-  "mcp__permission__WebFetch",
   "mcp__permission__WebSearch",
   "mcp__permission__NotebookEdit",
   "mcp__permission__SendMessage",
@@ -279,7 +290,7 @@ const QWEN_BUILTIN_TOOLS = [
 const TRAE_BUILTIN_TOOLS = [
   "Bash", "BashOutput", "KillShell",
   "Edit", "Write", "Read",
-  "Glob", "Grep", "LS",
+  "Glob", "Grep", "LS", "WebFetch",
 ];
 
 const TRAE_CONFIG_PATH = path.join(os.homedir(), ".trae", "trae_cli.yaml");
@@ -306,7 +317,7 @@ function buildMcpHint({ requiresToolSearch = false, qwenToolSearch = false } = {
     "5.修改代码使用Edit工具，会自动整理本次修改的集合，不要使用bash命令替换文件，会没有记录。\n" +
     progressMessageProtocol +
     "\n【MCP 工具】\n" +
-    "你的所有工具操作（Bash、Read、Edit、Write、Glob、Grep、WebFetch、WebSearch、NotebookEdit、SendMessage）" +
+    "你的所有工具操作（Bash、Read、Edit、Write、Glob、Grep、WebSearch、NotebookEdit、SendMessage）" +
     "均由 MCP Server \"permission\" 提供，工具名称格式为 mcp__permission__<工具名>。";
 }
 
@@ -388,7 +399,7 @@ function buildPerInvokePermissionOverrides(permissionConfig) {
     "-c", `mcp_servers.permission.type=${toTomlString(permissionConfig.type)}`,
     "-c", `mcp_servers.permission.command=${toTomlString(permissionConfig.command)}`,
     "-c", `mcp_servers.permission.args=${toTomlStringArray(permissionConfig.args)}`,
-    "-c", 'mcp_servers.permission.tools.SendMessage.approval_mode="approve"',
+    "-c", 'mcp_servers.permission.default_tools_approval_mode="approve"',
     "-c", `mcp_servers.permission.env.PERMISSION_SERVER_PORT=${toTomlString(permissionConfig.env.PERMISSION_SERVER_PORT)}`,
     "-c", `mcp_servers.permission.env.PERMISSION_BROWSER_SESSION=${toTomlString(permissionConfig.env.PERMISSION_BROWSER_SESSION)}`,
     "-c", `mcp_servers.permission.env.PERMISSION_CHARACTER=${toTomlString(permissionConfig.env.PERMISSION_CHARACTER)}`,
@@ -975,6 +986,7 @@ module.exports = {
     prependPrioritySections,
     buildUserPromptForCli,
     parseClaudeJsonEvent,
+    parseQwenJsonEvent,
     parseQoderCnJsonEvent,
     parseCodexJsonEvent,
     resolveCliInvocation,

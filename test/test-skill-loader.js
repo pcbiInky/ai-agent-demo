@@ -10,7 +10,6 @@ const MCP_TOOL_NAMES = [
   "mcp__permission__Write",
   "mcp__permission__Glob",
   "mcp__permission__Grep",
-  "mcp__permission__WebFetch",
   "mcp__permission__WebSearch",
   "mcp__permission__NotebookEdit",
 ];

@@ -65,7 +65,19 @@ const dom = new JSDOM(
   }
 );
 
-dom.window.eval(appJs);
+dom.window.eval(`${appJs}
+  state.sessionMembers = [
+    {
+      id: "codex-ctx", name: "Codex", cli: "codex", contextWindow: 262144,
+      runtimeMetrics: { contextTokens: 100000, modelContextWindow: 200000 },
+    },
+    {
+      id: "qwen-ctx", name: "Qwen", cli: "qwen", contextWindow: 160000,
+      runtimeMetrics: { contextTokens: 48000 },
+    },
+  ];
+  renderCharStatuses();
+`);
 
 const render = (win, index) => {
   const html = dom.window.eval(`renderMetricBar(${JSON.stringify(win)}, ${index})`);
@@ -115,6 +127,10 @@ assert(weekEmpty.value === "--", `非 ctx 维度无数据仍显示 --: ${weekEmp
 // renderCtxBar（非 qodercn 角色的 ctx 行）无数据时同样显示 0%
 const emptyCtxDoc = new JSDOM(`<body>${dom.window.eval("renderCtxBar(null, 262144)")}</body>`).window.document;
 assert(emptyCtxDoc.querySelector(".metric-bar-value")?.textContent === "0%", "renderCtxBar 无数据显示 0%");
+
+const roleCtx = (id) => dom.window.document.querySelector(`[data-role-id="${id}"] .role-card-footer .metric-bar-value`)?.textContent;
+assert(roleCtx("codex-ctx") === "50%", "Codex ctx 使用 CLI 报告的上下文窗口");
+assert(roleCtx("qwen-ctx") === "30%", "Qwen ctx 使用角色配置的上下文窗口");
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed > 0 ? 1 : 0);

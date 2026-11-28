@@ -15,11 +15,10 @@ const { McpServer } = require("@modelcontextprotocol/sdk/server/mcp.js");
 const { StdioServerTransport } = require("@modelcontextprotocol/sdk/server/stdio.js");
 const { z } = require("zod");
 const http = require("http");
-const { execSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const { runCommandTree, killActiveCommandTrees } = require("./lib/process-tree");
-const { globSync } = require("fs").promises ? { globSync: null } : {};
+const { globFiles, grepFiles } = require("./lib/permission-search");
 
 const PORT = process.env.PERMISSION_SERVER_PORT || "3000";
 // 主服务可能绑定具体网卡地址或 ::1，此时回报必须连它实际监听的地址
@@ -294,21 +293,10 @@ server.tool(
     path: z.string().optional().describe("搜索目录"),
   },
   async ({ pattern, path: searchPath }) => {
-    const ctx = getContext();
-    const effectivePath = searchPath || ctx.workingDirectory || process.cwd();
-    return withPermission("Glob", { pattern, path: effectivePath }, () => {
-      // 使用 find 命令模拟 glob
-      const dir = effectivePath;
-      try {
-        const result = execSync(
-          `find ${JSON.stringify(dir)} -type f -name ${JSON.stringify(pattern.replace(/\*\*\//g, ""))} 2>/dev/null | head -200`,
-          { encoding: "utf-8", timeout: 10_000 }
-        );
-        return result.trim() || "(未找到匹配文件)";
-      } catch {
-        return "(搜索失败)";
-      }
-    });
+    const effectivePath = path.resolve(getContext().workingDirectory || process.cwd(), searchPath || ".");
+    return withPermission("Glob", { pattern, path: effectivePath }, () =>
+      globFiles(effectivePath, pattern)
+    );
   }
 );
 
@@ -323,50 +311,14 @@ server.tool(
     output_mode: z.string().optional().describe("输出模式: content/files_with_matches/count"),
   },
   async ({ pattern, path: searchPath, glob: globFilter, output_mode }) => {
-    const ctx = getContext();
-    const effectivePath = searchPath || ctx.workingDirectory || process.cwd();
-    return withPermission("Grep", { pattern, path: effectivePath, glob: globFilter }, () => {
-      const dir = effectivePath;
-      let cmd = `rg --no-heading -n`;
-      if (output_mode === "files_with_matches") cmd = `rg -l`;
-      else if (output_mode === "count") cmd = `rg -c`;
-      if (globFilter) cmd += ` --glob ${JSON.stringify(globFilter)}`;
-      cmd += ` ${JSON.stringify(pattern)} ${JSON.stringify(dir)}`;
-      cmd += " 2>/dev/null | head -500";
-      try {
-        const result = execSync(cmd, { encoding: "utf-8", timeout: 15_000 });
-        return result.trim() || "(未找到匹配)";
-      } catch {
-        return "(未找到匹配)";
-      }
-    });
+    const effectivePath = path.resolve(getContext().workingDirectory || process.cwd(), searchPath || ".");
+    return withPermission("Grep", { pattern, path: effectivePath, glob: globFilter, output_mode }, () =>
+      grepFiles(effectivePath, pattern, globFilter, output_mode)
+    );
   }
 );
 
-// 7. WebFetch
-server.tool(
-  "WebFetch",
-  "获取 URL 内容",
-  {
-    url: z.string().describe("要获取的 URL"),
-    prompt: z.string().optional().describe("对内容的提示"),
-  },
-  async ({ url, prompt }) => {
-    return withPermission("WebFetch", { url, prompt }, () => {
-      try {
-        const result = execSync(
-          `curl -sL --max-time 30 ${JSON.stringify(url)} | head -c 50000`,
-          { encoding: "utf-8", timeout: 35_000 }
-        );
-        return result || "(空响应)";
-      } catch (err) {
-        return `获取失败: ${err.message}`;
-      }
-    });
-  }
-);
-
-// 8. WebSearch
+// 7. WebSearch
 // 桥接到主服务的 /api/web-search：批准后由主服务保管凭据并调用 DeepSeek，
 // 本进程不持有任何搜索密钥。客户端总超时采用明确的统一上限（上游可配置
 // 最大 120s + 5s 余量），避免"上游 120s 而工具端固定 65s"的冲突
@@ -434,7 +386,7 @@ server.tool(
   }
 );
 
-// 9. NotebookEdit
+// 8. NotebookEdit
 server.tool(
   "NotebookEdit",
   "编辑 Jupyter Notebook 单元格",
@@ -472,7 +424,7 @@ server.tool(
   }
 );
 
-// 10. SendMessage
+// 9. SendMessage
 server.tool(
   "SendMessage",
   "向当前聊天室发布消息，可通过 atTargets 显式召唤其他角色",
@@ -544,7 +496,7 @@ process.on("exit", () => killActiveCommandTrees("SIGKILL"));
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  log("MCP 工具代理服务器已启动（10 个工具已注册）");
+  log("MCP 工具代理服务器已启动");
 }
 
 main().catch((err) => {
