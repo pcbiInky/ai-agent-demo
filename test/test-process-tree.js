@@ -7,6 +7,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const {
+  IS_WINDOWS,
   listDescendantPids,
   killProcessTree,
   killActiveCommandTrees,
@@ -49,7 +50,7 @@ const pidFile = path.join(tmpDir, "grandchild.pid");
 const SPAWNER_SCRIPT = `
 const { spawn } = require("child_process");
 const fs = require("fs");
-const grandchild = spawn("sleep", ["300"], { detached: true, stdio: "ignore" });
+const grandchild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 600000)"], { detached: true, stdio: "ignore" });
 fs.writeFileSync(process.env.PID_FILE, String(grandchild.pid));
 grandchild.unref();
 setTimeout(() => {}, 600000);
@@ -74,7 +75,9 @@ setTimeout(() => {}, 600000);
     assert(pidAlive(parent.pid) && pidAlive(grandchildPid), "父子进程均在运行（孙进程独立进程组）");
 
     const descendants = listDescendantPids(parent.pid);
-    assert(descendants.includes(grandchildPid), `子孙枚举包含独立进程组的孙进程（${grandchildPid}）`);
+    if (!IS_WINDOWS) {
+      assert(descendants.includes(grandchildPid), `子孙枚举包含独立进程组的孙进程（${grandchildPid}）`);
+    }
 
     killProcessTree(parent, "SIGKILL");
     assert(await waitDead(parent.pid), "父进程被终止");
@@ -97,18 +100,18 @@ setTimeout(() => {}, 600000);
     const runawayStart = Date.now();
     const runaway = await runCommandTree("yes flood", { maxBuffer: 4096, timeoutMs: 60000 });
     const runawayMs = Date.now() - runawayStart;
-    assert(runaway.truncated === true && runaway.signal === "SIGKILL", "输出超限后命令被 SIGKILL 并标记截断");
+    assert(runaway.truncated && (IS_WINDOWS ? runaway.code !== 0 : runaway.signal === "SIGKILL"), "输出超限后命令被终止并标记截断");
     assert(runawayMs < 10000, `超限命令立即终止而不是跑到超时（耗时 ${runawayMs}ms）`);
 
     // ── 4. 超时：整棵树回收，含命令再启动的子孙 ──
     const slowPidFile = path.join(tmpDir, "slow-grandchild.pid");
     process.env.SLOW_PID_FILE = slowPidFile; // spawn 默认继承父进程环境
     const slow = await runCommandTree(
-      `node -e 'const{spawn}=require("child_process");const fs=require("fs");const g=spawn("sleep",["300"],{detached:true,stdio:"ignore"});fs.writeFileSync(process.env.SLOW_PID_FILE,String(g.pid));g.unref();setTimeout(()=>{},600000)'`,
-      { timeoutMs: 400 }
+      `node -e 'const{spawn}=require("child_process");const fs=require("fs");const g=spawn(process.execPath,["-e","setTimeout(() => {}, 600000)"],{detached:true,stdio:"ignore"});fs.writeFileSync(process.env.SLOW_PID_FILE,String(g.pid));g.unref();setTimeout(()=>{},600000)'`,
+      { timeoutMs: 1500 }
     );
     assert(slow.timedOut === true, "超时命令被标记 timedOut");
-    assert(slow.code === null && slow.signal === "SIGKILL", "超时后进程被 SIGKILL");
+    assert(IS_WINDOWS ? slow.code !== 0 : slow.code === null && slow.signal === "SIGKILL", "超时后进程被终止");
     if (fs.existsSync(slowPidFile)) {
       const slowGrandchild = Number(fs.readFileSync(slowPidFile, "utf8"));
       cleanupPids.push(slowGrandchild);
@@ -119,23 +122,21 @@ setTimeout(() => {}, 600000);
 
     // ── 5. killActiveCommandTrees：宿主退出语义 ──
     const { activeCommandChildren } = require("../lib/process-tree");
+    const hangingPidFile = path.join(tmpDir, "hanging-grandchild.pid");
+    process.env.SLOW_PID_FILE = hangingPidFile;
     const hanging = runCommandTree(
-      `node -e 'const{spawn}=require("child_process");const g=spawn("sleep",["300"],{detached:true,stdio:"ignore"});g.unref();setTimeout(()=>{},600000)'`,
+      `node -e 'const{spawn}=require("child_process");const fs=require("fs");const g=spawn(process.execPath,["-e","setTimeout(() => {}, 600000)"],{detached:true,stdio:"ignore"});fs.writeFileSync(process.env.SLOW_PID_FILE,String(g.pid));g.unref();setTimeout(()=>{},600000)'`,
       { timeoutMs: 60000 }
     );
-    await sleep(300);
+    const hangingDeadline = Date.now() + 5000;
+    while (!fs.existsSync(hangingPidFile) && Date.now() < hangingDeadline) await sleep(50);
     assert(activeCommandChildren.size === 1, "执行中的命令被跟踪");
-    const hangingChild = [...activeCommandChildren][0];
-    const hangingDescendants = listDescendantPids(hangingChild.pid);
-    // bash -c 对单条命令会 exec 优化（bash 进程直接被 node 替换），子孙至少含 sleep
-    assert(hangingDescendants.length >= 1, `命令的子孙被枚举（实际 ${hangingDescendants.length} 个）`);
+    const hangingPid = Number(fs.readFileSync(hangingPidFile, "utf8"));
+    cleanupPids.push(hangingPid);
     killActiveCommandTrees("SIGKILL");
     const hangingResult = await hanging;
-    assert(hangingResult.signal === "SIGKILL" || hangingResult.code === null, "宿主终止时执行中的命令被杀掉");
-    for (const pid of hangingDescendants) {
-      cleanupPids.push(pid);
-      assert(await waitDead(pid), `宿主终止时命令的子孙 ${pid} 被回收`);
-    }
+    assert(IS_WINDOWS ? hangingResult.code !== 0 : hangingResult.signal === "SIGKILL" || hangingResult.code === null, "宿主终止时执行中的命令被杀掉");
+    assert(await waitDead(hangingPid), `宿主终止时命令的子孙 ${hangingPid} 被回收`);
   } catch (err) {
     console.error("测试异常:", err);
     failed += 1;

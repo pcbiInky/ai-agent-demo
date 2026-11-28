@@ -2001,7 +2001,11 @@ function summarizeFileChanges(changes) {
 
 function shortenFilePath(filePath) {
   const wd = state.sessionMeta?.workingDirectory;
-  if (wd && filePath.startsWith(wd + "/")) return filePath.slice(wd.length + 1);
+  if (!wd) return filePath;
+  const windowsPath = /^[a-z]:[\\/]|^\\\\/i.test(wd);
+  const normalize = (value) => windowsPath ? value.replace(/\\/g, "/").toLowerCase() : value;
+  const prefix = normalize(wd).replace(/\/+$/, "") + "/";
+  if (normalize(filePath).startsWith(prefix)) return filePath.slice(prefix.length);
   return filePath;
 }
 
@@ -2386,7 +2390,7 @@ function openDiffPanel(character, messageId, filePath) {
     clearTimeout(_closeDiffTimer);
     _closeDiffTimer = null;
   }
-  $diffPanelTitle.textContent = filePath.split("/").pop();
+  $diffPanelTitle.textContent = filePath.split(/[\\/]/).pop();
   $diffPanelSub.textContent = filePath;
   clearDiffNav();
   $diffPanelContent.innerHTML = "";
@@ -2744,14 +2748,17 @@ function buildSessionGroups(sessions) {
   const groups = new Map();
   for (const s of sessions) {
     const trimmed = (s.workingDirectory || "").trim();
-    // 根目录 "/" 去尾斜杠后为空串，需保留为有效分组而非归入 Other。
-    const dir = trimmed.replace(/\/+$/, "") || (trimmed ? "/" : "");
-    const key = dir || OTHER_GROUP_KEY;
+    const windowsPath = /^[a-z]:[\\/]|^\\\\/i.test(trimmed);
+    const normalized = windowsPath ? trimmed.replace(/\\/g, "/") : trimmed;
+    const dir = /^[a-z]:\/+$/i.test(normalized)
+      ? trimmed.slice(0, 3)
+      : trimmed.replace(windowsPath ? /[\\/]+$/ : /\/+$/, "") || (trimmed ? "/" : "");
+    const key = windowsPath ? normalized.replace(/\/+$/, "").toLowerCase() : dir || OTHER_GROUP_KEY;
     if (!groups.has(key)) {
       groups.set(key, {
         key,
         dir,
-        name: dir ? (dir.replace(/\/+$/, "").split("/").pop() || dir) : "Other",
+        name: dir ? (normalized.replace(/\/+$/, "").split("/").pop() || dir) : "Other",
         sessions: [],
         lastMessageAt: 0,
       });

@@ -60,15 +60,19 @@ function waitForRawResponse(predicate, timeoutMs = 5000) {
   });
 }
 
+const { officePythonArgs } = require("../lib/office-python");
+
 function startWorker() {
   return new Promise((resolve, reject) => {
     rawResponses.length = 0;
     rawResponseWaiters.length = 0;
-    worker = spawn("python3", ["-u", PYTHON_WORKER], {
+    const { command, args } = officePythonArgs(PYTHON_WORKER);
+    worker = spawn(command, args, {
       stdio: ["pipe", "pipe", "pipe"],
       cwd: path.join(__dirname, ".."),
     });
     worker.stderr.on("data", () => {}); // suppress logs
+    worker.once("error", reject);
     rl = readline.createInterface({ input: worker.stdout });
     rl.on("line", (line) => {
       recordRawResponse(line);
@@ -123,10 +127,16 @@ function cleanup(tmpDir) {
 
 let passed = 0;
 let failed = 0;
+let skipped = 0;
+const SKIP = Symbol("skip");
 
 async function test(name, fn) {
   try {
-    await fn();
+    if (await fn() === SKIP) {
+      skipped++;
+      console.log(`  - ${name}: skipped (file symlink creation is unavailable)`);
+      return;
+    }
     passed++;
     console.log(`  ✓ ${name}`);
   } catch (e) {
@@ -538,15 +548,23 @@ async function runTests() {
     const realFile = path.join(tmpDir, "real.docx");
     const linkFile = path.join(tmpDir, "link.docx");
     fs.writeFileSync(realFile, "dummy");
-    fs.symlinkSync(realFile, linkFile);
     try {
-      store.save(session.id, linkFile);
-      throw new Error("Should have thrown");
-    } catch (e) {
-      assert(e.message.includes("symlink"), e.message);
+      try {
+        fs.symlinkSync(realFile, linkFile);
+      } catch (error) {
+        if (process.platform === "win32" && error.code === "EPERM") return SKIP;
+        throw error;
+      }
+      try {
+        store.save(session.id, linkFile);
+        throw new Error("Should have thrown");
+      } catch (e) {
+        assert(e.message.includes("symlink"), e.message);
+      }
+    } finally {
+      store.destroy();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
-    store.destroy();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   await test("Save: rejects overwrite without flag", () => {
@@ -623,7 +641,7 @@ async function runTests() {
   // ====== Cleanup ======
   stopWorker();
 
-  console.log(`\nResults: ${passed} passed, ${failed} failed`);
+  console.log(`\nResults: ${passed} passed, ${failed} failed, ${skipped} skipped`);
   process.exit(failed > 0 ? 1 : 0);
 }
 

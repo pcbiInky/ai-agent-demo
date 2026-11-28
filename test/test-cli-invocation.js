@@ -103,6 +103,14 @@ const exeResolved = __test.resolveCliInvocation("C:\\Tools\\claude.exe", ["--ver
 assert(exeResolved.command === "C:\\Tools\\claude.exe", ".exe stays unchanged");
 assert(exeResolved.args.join("|") === "--version", ".exe keeps args");
 
+const nativeResolved = __test.resolveCliInvocation("dsh", ["--profile", "acp"], {
+  platform: "win32",
+  where: (command) => command === "dsh" ? ["C:\\Program Files\\dsh\\dsh.exe"] : [],
+});
+
+assert(nativeResolved.command === "C:\\Program Files\\dsh\\dsh.exe", "native executable resolves from PATH");
+assert(nativeResolved.args.join("|") === "--profile|acp", "native executable keeps args");
+
 const nonWindows = __test.resolveCliInvocation("claude", ["--version"], {
   platform: "darwin",
   nodePath,

@@ -18,6 +18,7 @@ const pathMod = require("path");
 const readline = require("readline");
 const fs = require("fs");
 const { OfficeSessionStore } = require("./lib/office-session-store");
+const { officePythonArgs } = require("./lib/office-python");
 const {
   OpenDocumentSessionInput,
   AnalyzeDocumentInput,
@@ -41,7 +42,8 @@ class PythonWorker {
 
   start() {
     const workerPath = pathMod.join(__dirname, "python", "office_worker.py");
-    this._proc = spawn("python3", ["-u", workerPath], {
+    const { command, args } = officePythonArgs(workerPath);
+    this._proc = spawn(command, args, {
       stdio: ["pipe", "pipe", "pipe"],
       cwd: __dirname,
     });
@@ -52,13 +54,20 @@ class PythonWorker {
       process.stderr.write(chunk);
     });
 
-    this._proc.on("exit", (code) => {
-      log(`Python worker exited with code ${code}`);
+    const workerFailed = (message) => {
       this._alive = false;
       for (const [, { reject }] of this._pending) {
-        reject(Object.assign(new Error("Python worker exited unexpectedly"), { code: "WORKER_EXIT" }));
+        reject(Object.assign(new Error(message), { code: "WORKER_EXIT" }));
       }
       this._pending.clear();
+    };
+    this._proc.on("error", (error) => workerFailed(
+      `Cannot start Python (${command}): ${error.message}. Set OFFICE_PYTHON to the Python executable.`
+    ));
+    this._proc.stdin.on("error", (error) => workerFailed(error.message));
+    this._proc.on("close", (code) => {
+      log(`Python worker exited with code ${code}`);
+      workerFailed(`Python worker exited with code ${code}`);
     });
 
     this._rl = readline.createInterface({ input: this._proc.stdout });

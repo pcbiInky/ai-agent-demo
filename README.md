@@ -7,6 +7,21 @@ node server.js            # 默认 http://127.0.0.1:3000，仅本机可访问
 PORT=8080 node server.js  # 换端口
 ```
 
+### Windows PowerShell
+
+安装 Node.js 和 Git for Windows，确保 `node`、`npm.cmd` 与 `git` 可以在 PowerShell 中调用。在项目目录执行：
+
+```powershell
+npm.cmd ci
+npm.cmd start
+```
+
+默认访问 `http://127.0.0.1:3000`。如需使用其他端口，启动前执行 `$env:PORT = '8080'`。
+
+- Bash 工具保留 Bash 语法，并自动在 Git for Windows 安装目录中查找 Git Bash。也可用 `$env:GIT_BASH_PATH` 指定 `bash.exe` 的完整路径。
+- Office MCP 需要 Python 3。在 PowerShell 中执行 `python -m pip install -r python/requirements.txt`。使用虚拟环境或单独的 Python 安装时，可将 `$env:OFFICE_PYTHON` 设为相应 `python.exe` 的完整路径，并使用同一个解释器安装依赖。
+- 在 Windows 上安装并登录所选角色使用的 CLI，确保其可执行文件或 npm 启动脚本在 `PATH` 中。
+
 ## 跨设备访问
 
 默认只监听回环地址，手机/其他电脑访问不到，且不启用门禁。需要跨设备时显式设置 `HOST`（非回环地址会强制启用门禁）；也可以只设置 `ACCESS_TOKEN` 而保持回环监听，用于本机 TLS 反向代理对外发布的部署。门禁启用后页面、全部 `/api/*`（含会话列表、历史、SSE）与静态资源都需要令牌，**本机浏览器也不例外**（不按来源地址放行，避免"远端 → 本机反向代理 → 回环上游"绕过门禁）：
