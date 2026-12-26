@@ -396,7 +396,8 @@ function getCliInvocation(cli, args) {
 
 function buildPerInvokePermissionOverrides(permissionConfig) {
   return [
-    "-c", `mcp_servers.permission.type=${toTomlString(permissionConfig.type)}`,
+    // codex-cli 0.180+ 已移除 mcp_servers.*.type 字段（stdio 为默认传输方式），
+    // 传入会报 "unknown configuration field `mcp_servers.*.type`"。
     "-c", `mcp_servers.permission.command=${toTomlString(permissionConfig.command)}`,
     "-c", `mcp_servers.permission.args=${toTomlStringArray(permissionConfig.args)}`,
     "-c", 'mcp_servers.permission.default_tools_approval_mode="approve"',
