@@ -587,3 +587,46 @@ test("关闭后重开同一 Mission，旧详情失败响应不会显示到新详
   assert.ok(!harness.document.querySelector("#mission-error").textContent.includes("old detail failed"));
   assert.ok(harness.document.querySelector("#mission-body").textContent.includes("New requirement"));
 });
+
+test("Mission Table 显示编号列、三位编号与失效前置引用", async (t) => {
+  const payload = {
+    missions: [
+      mission("m1", "done", { status: "已完成", number: 1, dependencyIds: [], dependencies: [] }),
+      mission("m2", "queued", {
+        status: "排队中", number: 100,
+        dependencyIds: ["m1", "gone", "m3"],
+        dependencies: [
+          { id: "m1", title: "Mission m1", status: "已完成", execution: "done", number: 1 },
+          { id: "gone", title: "前置 Mission 不可用", status: null, execution: null, number: null },
+          { id: "m3", title: "Mission m3", status: "运行中", execution: "running", number: 20 },
+        ],
+      }),
+      mission("m3", "running", { status: "运行中", number: 20, dependencyIds: [], dependencies: [] }),
+    ],
+    counts: { "role-1": 1 },
+    toolApprovals: [],
+  };
+  const harness = createHarness({ initial: payload, currentMission: payload });
+  t.after(() => harness.close());
+  await waitFor(() => harness.summary(harness.desktop).total === "3", "编号测试摘要未更新");
+  await harness.openFrom(harness.desktop, 3);
+  const document = harness.document;
+  const headers = [...document.querySelectorAll("#mission-body thead th")].map((node) => node.textContent);
+  assert.deepEqual(headers, ["Mission", "阶段", "前置 Mission", "目标分支", "会话"]);
+  const rowFor = (title) => [...document.querySelectorAll("#mission-body tbody tr")]
+    .find((row) => row.querySelector("td button")?.textContent === title);
+  const cellsFor = (title) => [...rowFor(title).querySelectorAll("td")];
+  assert.match(cellsFor("Mission m2")[0].textContent, /M#100/);
+  assert.equal(cellsFor("Mission m2")[0].querySelector("button").textContent, "Mission m2");
+  assert.equal(rowFor("Mission m2").querySelector(".mission-status").textContent, "等待");
+  assert.equal(cellsFor("Mission m2")[2].textContent, "M#01, 不可用, M#20");
+  assert.match(cellsFor("Mission m3")[0].textContent, /M#20/);
+  assert.equal(cellsFor("Mission m1")[2].textContent, "-");
+  const statusSelect = document.querySelector('#mission-body select[aria-label="筛选 Mission 状态"]');
+  assert.ok([...statusSelect.options].some((option) => option.value === "等待"));
+  statusSelect.value = "等待";
+  statusSelect.dispatchEvent(new harness.window.Event("change", { bubbles: true }));
+  assert.ok(rowFor("Mission m2"));
+  assert.equal(rowFor("Mission m1"), undefined);
+  assert.equal(rowFor("Mission m3"), undefined);
+});
