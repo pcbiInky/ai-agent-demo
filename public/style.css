@@ -1125,26 +1125,6 @@ input::placeholder, textarea::placeholder {
 }
 
 /* ── 设置按钮与弹窗 ───────────────────── */
-#settings-btn {
-  position: fixed;
-  left: 16px;
-  bottom: 16px;
-  width: 46px;
-  height: 46px;
-  border: none;
-  border-radius: 50%;
-  background: var(--header-bg);
-  color: var(--header-text);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
-  cursor: pointer;
-  z-index: 50;
-}
-#settings-btn svg { width: 22px; height: 22px; }
-#settings-btn:hover { opacity: 0.92; }
-
 .modal.hidden { display: none; }
 .modal {
   position: fixed;
@@ -1806,7 +1786,6 @@ input::placeholder, textarea::placeholder {
 @media (max-width: 900px) {
   #app { grid-template-columns: 1fr; }
   #sidebar-left, #sidebar-right { display: none; }
-  #settings-btn { left: 12px; bottom: 12px; }
   .setting-row { grid-template-columns: 60px 1fr 1fr; }
   .setting-row .ctx-input, .setting-row .setting-actions { grid-column: span 2; }
 }
@@ -1975,26 +1954,6 @@ input::placeholder, textarea::placeholder {
   gap: 8px;
 }
 
-#settings-btn,
-.chat-settings-btn {
-  position: static;
-  width: 28px;
-  height: 28px;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-  color: var(--header-text);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  box-shadow: none;
-  cursor: pointer;
-  z-index: auto;
-  appearance: none;
-  -webkit-appearance: none;
-}
-
 /* 回复/文件修改面板展开时，设置按钮仍需保持可见且可点击（高于面板 z-index） */
 #settings-btn {
   position: relative;
@@ -2012,23 +1971,6 @@ input::placeholder, textarea::placeholder {
   body:has(#diff-panel.open) #settings-btn {
     margin-right: 48px;
   }
-}
-
-#settings-btn:hover,
-.chat-settings-btn:hover {
-  opacity: 0.86;
-}
-
-#settings-btn:focus,
-.chat-settings-btn:focus {
-  outline: none;
-  box-shadow: none;
-}
-
-#settings-btn svg,
-.chat-settings-btn svg {
-  width: 28px;
-  height: 28px;
 }
 
 /* ── Settings Layout ───────────────────────── */
@@ -2220,6 +2162,7 @@ input::placeholder, textarea::placeholder {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .chat-icon-btn {
@@ -2867,7 +2810,6 @@ summary:focus-visible,
 }
 
 #settings-btn:focus-visible,
-.chat-settings-btn:focus-visible,
 .chat-icon-btn:focus-visible {
   outline: 2px solid var(--defualt-button);
   outline-offset: 2px;
