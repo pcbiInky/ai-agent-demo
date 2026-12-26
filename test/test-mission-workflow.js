@@ -23,6 +23,7 @@ function fixture(t, runRole, options = {}) {
   const repository = path.join(tmp, "repository");
   const subdir = path.join(repository, "app");
   fs.mkdirSync(subdir, { recursive: true });
+  if (options.init) options.init(repository, subdir);
   fs.writeFileSync(path.join(subdir, "example.js"), "base\n");
   git(repository, ["init", "-b", "main"]);
   git(repository, ["config", "user.name", "Workflow test"]);
@@ -744,4 +745,927 @@ test("review-policy PATCH auto-approves a pending final review and preserves art
   assert.equal(repeated.completions.filter((entry) => entry.kind === "design").length, 1);
   assert.equal(repeated.completions.filter((entry) => entry.kind === "acceptance").length, 1);
   assert.equal(repeated.completions.filter((entry) => entry.kind === "development").length, 1);
+});
+
+function advanceBranch(fix, branch, mutate, message) {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "mission-target-"));
+  const tree = path.join(temp, "tree");
+  git(fix.repository, ["worktree", "add", tree, branch]);
+  try {
+    mutate(tree);
+    git(tree, ["add", "-A"]);
+    git(tree, ["commit", "-m", message]);
+    return commit(fix.repository, branch);
+  } finally {
+    try { git(fix.repository, ["worktree", "remove", "--force", tree]); } catch { /* ignore */ }
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+function resetMergeState(tree, base) {
+  git(tree, ["reset", "--hard", base]);
+  git(tree, ["clean", "-fd"]);
+  for (const name of ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"]) {
+    const file = git(tree, ["rev-parse", "--path-format=absolute", "--git-path", name]).trim();
+    fs.rmSync(file, { force: true });
+  }
+}
+
+test("final approval merge conflict falls back to development and completes the resolved merge", async (t) => {
+  let oldFinalReview;
+  let oldApproved;
+  let conflictTarget;
+  let acceptanceRuns = 0;
+  let devConflictRuns = 0;
+  let commitRuns = 0;
+  let releaseConflictRole;
+  const stages = [];
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    stages.push(context.stage);
+    const report = (action, fields = {}) => workflow.report(task.runId, {
+      requestId: task.runId + ":" + action + ":" + (fields.decision || fields.summary || action),
+      action, summary: action, ...fields,
+    });
+    if (context.stage === "design") {
+      report("design", { markdown: "# Conflict plan" });
+    } else if (context.stage === "development") {
+      if (!context.conflict) {
+        fs.writeFileSync(path.join(task.cwd, "example.js"), "feature v1\n");
+        fs.writeFileSync(path.join(task.cwd, ".gitignore"), "target-extra.txt\n");
+        report("development", { tests: "first development tests" });
+      } else {
+        devConflictRuns++;
+        assert.equal(context.conflict.base, oldApproved);
+        assert.equal(context.conflict.target, conflictTarget);
+        assert.equal(context.conflict.branch, "delivery");
+        assert.deepEqual(context.conflict.paths, ["app/example.js"]);
+        if (devConflictRuns === 1) {
+          await new Promise((resolve) => { releaseConflictRole = resolve; });
+          let failed = false;
+          try { git(task.tree, ["merge", "--no-ff", "--no-commit", context.conflict.target]); } catch { failed = true; }
+          assert.equal(failed, true);
+          assert.equal(git(task.tree, ["rev-parse", "--verify", "MERGE_HEAD"]).trim(), context.conflict.target);
+          assert.throws(() => workflow.report(task.runId, {
+            requestId: "unresolved-index", action: "development", summary: "Dev", tests: "unresolved",
+          }), /未解决/);
+          let mission = workflow.get(context.id);
+          assert.equal(mission.stage, "development");
+          assert.ok(mission.conflict);
+          fs.writeFileSync(path.join(task.tree, "app", "example.js"), "feature v1 + target\n");
+          git(task.tree, ["add", "-A"]);
+          assert.equal(git(task.tree, ["ls-files", "--", "app/target-extra.txt"]).trim(), "app/target-extra.txt");
+          const mergeHeadFile = git(task.tree, [
+            "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD",
+          ]).trim();
+          const originalMergeHead = fs.readFileSync(mergeHeadFile, "utf8");
+          fs.writeFileSync(mergeHeadFile, originalMergeHead.trimEnd() + "\n" + oldApproved + "\n");
+          assert.throws(() => workflow.report(task.runId, {
+            requestId: "multiple-merge-heads", action: "development", summary: "Dev", tests: "multi",
+          }), /MERGE_HEAD/);
+          const blockedMission = workflow.get(context.id);
+          assert.equal(blockedMission.stage, "development");
+          assert.ok(blockedMission.conflict);
+          assert.equal(blockedMission.candidate, undefined);
+          fs.writeFileSync(mergeHeadFile, originalMergeHead);
+          const state = report("development", { tests: "resolved tests" });
+          assert.equal(state.status, "待 SE 验收");
+        } else {
+          assert.equal(commit(task.tree, "HEAD"), oldApproved);
+          assert.equal(git(task.tree, ["rev-parse", "--verify", "MERGE_HEAD"]).trim(), conflictTarget);
+          assert.equal(fs.readFileSync(path.join(task.tree, "app", "example.js"), "utf8"), "feature v1 + target\n");
+          fs.writeFileSync(path.join(task.tree, "app", "example.js"), "feature v1 + target + se fix\n");
+          git(task.tree, ["add", "-A"]);
+          report("development", { tests: "se fix tests" });
+        }
+      }
+    } else if (context.stage === "acceptance") {
+      acceptanceRuns++;
+      const mission = workflow.get(context.id);
+      const candidate = mission.candidate;
+      if (acceptanceRuns === 1) {
+        assert.deepEqual(candidate.parents, undefined);
+        assert.equal(fs.readFileSync(path.join(task.cwd, "example.js"), "utf8"), "feature v1\n");
+        report("acceptance", { decision: "pass", summary: "Initial acceptance" });
+      } else {
+        assert.deepEqual(candidate.parents, [oldApproved, conflictTarget]);
+        const identity = git(task.tree, ["show", "-s", "--format=%T%n%P", "HEAD"]).trim();
+        assert.equal(identity, candidate.tree + "\n" + [oldApproved, conflictTarget].join(" "));
+        assert.ok(path.basename(task.tree).includes(candidate.tree));
+        assert.ok(path.basename(task.tree).includes(oldApproved));
+        assert.ok(path.basename(task.tree).includes(conflictTarget));
+        if (acceptanceRuns === 2) {
+          assert.match(fs.readFileSync(path.join(task.cwd, "example.js"), "utf8"), /feature v1 \+ target/);
+          report("acceptance", { decision: "return", summary: "Need one more fix" });
+        } else {
+          assert.match(fs.readFileSync(path.join(task.cwd, "example.js"), "utf8"), /se fix/);
+          assert.equal(fs.readFileSync(path.join(task.cwd, "target-extra.txt"), "utf8"), "target extra\n");
+          assert.equal(git(task.tree, ["show", "HEAD:app/target-extra.txt"]), "target extra\n");
+          report("acceptance", { decision: "pass", summary: "Looks good" });
+        }
+      }
+    } else if (context.stage === "commit") {
+      commitRuns++;
+      if (commitRuns === 1) {
+        assert.equal(context.conflict, undefined);
+        git(task.tree, ["add", "-A"]);
+        git(task.tree, ["commit", "-m", "Feature v1"]);
+        const state = report("commit", { summary: "Feature commit" });
+        assert.equal(state.status, "完成待铲屎官验收");
+      } else {
+        assert.ok(context.conflict);
+        assert.equal(fs.readFileSync(path.join(task.tree, "app", "example.js"), "utf8"), "feature v1 + target + se fix\n");
+        git(task.tree, ["commit", "-m", "Resolve target conflict"]);
+        const head = commit(task.tree, "HEAD");
+        const parents = git(task.tree, ["show", "-s", "--format=%P", "HEAD"]).trim();
+        assert.equal(parents, oldApproved + " " + conflictTarget);
+        const state = report("commit", { summary: "Merge commit" });
+        assert.equal(state.status, "完成待铲屎官验收");
+        const mission = workflow.get(context.id);
+        assert.equal(mission.conflict, undefined);
+        assert.equal(mission.reviews.at(-1).head, head);
+        assert.equal(mission.reviews.at(-1).base, conflictTarget);
+        assert.equal(mission.reviews.at(-1).roundBase, oldApproved);
+      }
+    } else if (context.stage === "merge") {
+      git(task.tree, ["merge", "--no-ff", "--no-edit", context.approvedHead]);
+      const state = report("merge");
+      assert.equal(state.status, "已完成");
+    }
+    return {};
+  });
+  const id = fix.mission.id;
+  const workflow = fix.workflow();
+  await waitFor(fix, id, (item) => item.status === "待方案评审");
+  workflow.decide(id, workflow.get(id).reviews.at(-1).id, { decision: "pass" });
+  let mission = await waitFor(fix, id, (item) => item.reviews.length === 2 && item.execution === "review");
+  oldFinalReview = mission.reviews.at(-1);
+  oldApproved = oldFinalReview.head;
+  conflictTarget = advanceBranch(fix, "delivery", (tree) => {
+    fs.writeFileSync(path.join(tree, "app", "example.js"), "target v1\n");
+    fs.writeFileSync(path.join(tree, "app", "target-extra.txt"), "target extra\n");
+  }, "Target conflicting change");
+  assert.notEqual(conflictTarget, oldApproved);
+  const decided = workflow.decide(id, oldFinalReview.id, { decision: "pass" });
+  assert.equal(decided.stage, "merge");
+  assert.equal(decided.approvedHead, oldApproved);
+  mission = await waitFor(fix, id, (item) => item.conflict?.target === conflictTarget && item.stage === "development");
+  assert.equal(mission.status, "待开发");
+  assert.equal(mission.execution, "queued");
+  assert.equal(commit(fix.repository, "delivery"), conflictTarget);
+  assert.equal(mission.approvedHead, undefined);
+  assert.equal(mission.deliveredHead, undefined);
+  assert.equal(mission.candidate, undefined);
+  assert.equal(mission.acceptanceNote, undefined);
+  assert.equal(mission.roundBase, oldApproved);
+  assert.equal(mission.devBase, conflictTarget);
+  assert.equal(mission.conflict.base, oldApproved);
+  assert.deepEqual(mission.conflict.paths, ["app/example.js"]);
+  assert.equal(mission.integration, undefined);
+  assert.equal(mission.history.filter((entry) => entry.text.includes("合并冲突，已回退到开发阶段")).length, 1);
+  const fallbackEvent = mission.history.find((entry) => entry.text.includes("合并冲突，已回退到开发阶段"));
+  assert.match(fallbackEvent.text, /目标分支：delivery/);
+  assert.match(fallbackEvent.text, new RegExp("基线：" + oldApproved));
+  assert.match(fallbackEvent.text, /恢复原因：合并派发预检确认目标分支与获批提交冲突/);
+  assert.ok(fallbackEvent.text.includes("app/example.js"));
+  assert.match(workflow.diff(id, oldFinalReview.id), /feature v1/);
+  assert.deepEqual(workflow.snapshot(id, oldFinalReview.id), ["app/.gitignore", "app/example.js"]);
+  assert.equal(workflow.snapshot(id, oldFinalReview.id, "app/example.js"), "feature v1\n");
+  mission = await waitFor(fix, id, (item) => item.status === "开发中");
+  assert.equal(typeof releaseConflictRole, "function");
+  const release = releaseConflictRole;
+  releaseConflictRole = null;
+  release();
+  mission = await waitFor(fix, id, (item) => item.reviews.length === 3 && item.execution === "review");
+  const newFinal = mission.reviews.at(-1);
+  assert.equal(newFinal.kind, "final");
+  assert.equal(newFinal.base, conflictTarget);
+  assert.equal(newFinal.roundBase, oldApproved);
+  assert.equal(mission.conflict, undefined);
+  assert.equal(commit(fix.repository, "delivery"), conflictTarget);
+  const newPass = workflow.decide(id, newFinal.id, { decision: "pass" });
+  assert.equal(newPass.stage, "merge");
+  assert.equal(newPass.approvedHead, newFinal.head);
+  assert.equal(commit(fix.repository, "delivery"), conflictTarget);
+  mission = await waitFor(fix, id, (item) => item.cleanup === "已清理");
+  assert.equal(mission.status, "已完成");
+  assert.equal(devConflictRuns, 2);
+  assert.equal(acceptanceRuns, 3);
+  assert.equal(git(fix.repository, ["show", "delivery:app/example.js"]), "feature v1 + target + se fix\n");
+  assert.equal(git(fix.repository, ["show", "delivery:app/target-extra.txt"]), "target extra\n");
+  git(fix.repository, ["merge-base", "--is-ancestor", newFinal.head, "delivery"]);
+  assert.equal(fs.existsSync(mission.paths.development), false);
+  assert.equal(fs.existsSync(mission.paths.integration), false);
+  assert.equal(fs.existsSync(mission.paths.design), false);
+  assert.ok(mission.acceptanceTrees.every((tree) => !fs.existsSync(tree)));
+  assert.equal(mission.history.filter((entry) => entry.text.includes("合并失败恢复时确认目标分支冲突")).length, 0);
+  assert.equal(mission.reviews.filter((review) => review.kind === "final").length, 2);
+  assert.deepEqual(stages.slice(0, 4), ["design", "development", "acceptance", "commit"]);
+});
+
+test("merge conflict found while submitting merge result reuses integration worktree with new approval", async (t) => {
+  let baseCommit;
+  let firstApproved;
+  let secondApproved;
+  let targetHead;
+  let integrationPath;
+  let firstMergeHead;
+  let commitRuns = 0;
+  let acceptanceRuns = 0;
+  let mergeRuns = 0;
+  const stages = [];
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    stages.push(context.stage);
+    const report = (action, fields = {}) => workflow.report(task.runId, {
+      requestId: task.runId + ":" + action + ":" + (fields.summary || action),
+      action, summary: action, ...fields,
+    });
+    if (context.stage === "design") {
+      report("design", { markdown: "# Plan" });
+    } else if (context.stage === "development") {
+      if (!context.conflict) {
+        fs.writeFileSync(path.join(task.cwd, "example.js"), "feature v1\n");
+        report("development", { tests: "dev1" });
+      } else {
+        assert.equal(context.conflict.base, firstApproved);
+        assert.equal(context.conflict.target, targetHead);
+        let failed = false;
+        try { git(task.tree, ["merge", "--no-ff", "--no-commit", targetHead]); } catch { failed = true; }
+        assert.equal(failed, true);
+        fs.writeFileSync(path.join(task.cwd, "example.js"), "feature v1 + target\n");
+        git(task.tree, ["add", "-A"]);
+        report("development", { tests: "resolved" });
+      }
+    } else if (context.stage === "acceptance") {
+      acceptanceRuns++;
+      if (acceptanceRuns === 2) {
+        const mission = workflow.get(context.id);
+        assert.deepEqual(mission.candidate.parents, [firstApproved, targetHead]);
+      }
+      report("acceptance", { decision: "pass", summary: "pass " + acceptanceRuns });
+    } else if (context.stage === "commit") {
+      commitRuns++;
+      git(task.tree, ["add", "-A"]);
+      if (commitRuns === 1) git(task.tree, ["commit", "-m", "Feature v1"]);
+      else git(task.tree, ["commit", "-m", "Merge target"]);
+      report("commit", { summary: "commit " + commitRuns });
+      const mission = workflow.get(context.id);
+      const review = mission.reviews.at(-1);
+      if (commitRuns === 1) firstApproved = review.head;
+      else secondApproved = review.head;
+      assert.equal(review.decisionSource, "automatic");
+    } else if (context.stage === "merge") {
+      mergeRuns++;
+      if (mergeRuns === 1) {
+        assert.equal(context.approvedHead, firstApproved);
+        assert.equal(context.mergeBase, baseCommit);
+        integrationPath = task.tree;
+        git(task.tree, ["merge", "--no-ff", "--no-edit", context.approvedHead]);
+        firstMergeHead = commit(task.tree, "HEAD");
+        assert.equal(git(task.tree, ["show", "-s", "--format=%P", "HEAD"]).trim(), baseCommit + " " + firstApproved);
+        targetHead = advanceBranch(fix, "delivery", (tree) => {
+          fs.writeFileSync(path.join(tree, "app", "example.js"), "target v1\n");
+          fs.writeFileSync(path.join(tree, "app", "target-extra.txt"), "target extra\n");
+        }, "Target conflicting change");
+        const state = report("merge", { summary: "merge 1" });
+        assert.equal(state.status, "待开发");
+        assert.equal(state.execution, "queued");
+        const mission = workflow.get(context.id);
+        assert.equal(commit(fix.repository, "delivery"), targetHead);
+        assert.equal(mission.conflict.base, firstApproved);
+        assert.equal(mission.conflict.target, targetHead);
+        assert.deepEqual(mission.integration, { base: baseCommit, head: firstApproved });
+        assert.equal(commit(task.tree, "HEAD"), firstMergeHead);
+        assert.equal(fs.existsSync(integrationPath), true);
+        assert.equal(mission.approvedHead, undefined);
+        assert.equal(mission.history.filter((entry) => entry.text.includes("合并角色提交结果时确认目标分支冲突")).length, 1);
+      } else {
+        assert.equal(context.approvedHead, secondApproved);
+        assert.notEqual(secondApproved, firstApproved);
+        assert.equal(context.mergeBase, targetHead);
+        assert.equal(task.tree, integrationPath);
+        assert.equal(commit(task.tree, "HEAD"), targetHead);
+        git(task.tree, ["merge", "--no-ff", "--no-edit", context.approvedHead]);
+        const state = report("merge", { summary: "merge 2" });
+        assert.equal(state.status, "已完成");
+      }
+    }
+    return {};
+  }, { publish: { skipHumanReview: true } });
+  baseCommit = fix.mission.repo.base;
+  const id = fix.mission.id;
+  const mission = await waitFor(fix, id, (item) => item.cleanup === "已清理");
+  assert.equal(mission.status, "已完成");
+  assert.equal(mission.skipHumanReview, true);
+  assert.equal(acceptanceRuns, 2);
+  assert.equal(commitRuns, 2);
+  assert.equal(mergeRuns, 2);
+  assert.deepEqual(stages, ["design", "development", "acceptance", "commit", "merge", "development", "acceptance", "commit", "merge"]);
+  const finals = mission.reviews.filter((review) => review.kind === "final");
+  assert.equal(finals.length, 2);
+  assert.ok(finals.every((review) => review.decisionSource === "automatic"));
+  assert.equal(finals[0].head, firstApproved);
+  assert.equal(finals[1].head, secondApproved);
+  assert.equal(finals[1].base, targetHead);
+  assert.equal(finals[1].roundBase, firstApproved);
+  assert.equal(mission.approvedHead, secondApproved);
+  assert.equal(mission.conflict, undefined);
+  assert.equal(fs.existsSync(integrationPath), false);
+  assert.equal(git(fix.repository, ["show", "delivery:app/example.js"]), "feature v1 + target\n");
+  assert.equal(git(fix.repository, ["show", "delivery:app/target-extra.txt"]), "target extra\n");
+  assert.equal(mission.history.filter((entry) => entry.text.includes("合并冲突，已回退到开发阶段")).length, 1);
+});
+
+test("conflict context survives restart and re-dispatch continues the same merge progress", async (t) => {
+  let firstCommit;
+  let targetHead;
+  let devTreePath;
+  let commitRuns = 0;
+  let devConflictRuns = 0;
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    const report = (action, fields = {}) => workflow.report(task.runId, {
+      requestId: task.runId + ":" + action + ":" + (fields.summary || action),
+      action, summary: action, ...fields,
+    });
+    if (context.stage === "design") {
+      report("design", { markdown: "# Restart plan" });
+    } else if (context.stage === "development") {
+      if (!context.conflict) {
+        fs.writeFileSync(path.join(task.cwd, "example.js"), "feature v1\n");
+        report("development", { tests: "dev1" });
+      } else {
+        devConflictRuns++;
+        assert.equal(context.conflict.base, firstCommit);
+        assert.equal(context.conflict.target, targetHead);
+        if (devTreePath) assert.equal(task.tree, devTreePath);
+        devTreePath = task.tree;
+        if (devConflictRuns === 1) {
+          let failed = false;
+          try { git(task.tree, ["merge", "--no-ff", "--no-commit", targetHead]); } catch { failed = true; }
+          assert.equal(failed, true);
+          fs.writeFileSync(path.join(task.tree, "app", "example.js"), "partial fix\n");
+          throw new Error("fixture conflict dev crashed");
+        }
+        assert.equal(commit(task.tree, "HEAD"), firstCommit);
+        assert.equal(git(task.tree, ["rev-parse", "--verify", "MERGE_HEAD"]).trim(), targetHead);
+        assert.equal(fs.readFileSync(path.join(task.tree, "app", "example.js"), "utf8"), "partial fix\n");
+        fs.writeFileSync(path.join(task.tree, "app", "example.js"), "feature v1 + target\n");
+        git(task.tree, ["add", "-A"]);
+        report("development", { tests: "continued tests" });
+      }
+    } else if (context.stage === "acceptance") {
+      report("acceptance", { decision: "pass", summary: "Accepted" });
+    } else if (context.stage === "commit") {
+      commitRuns++;
+      git(task.tree, ["add", "-A"]);
+      if (commitRuns === 1) {
+        git(task.tree, ["commit", "-m", "Feature v1"]);
+        firstCommit = commit(task.tree, "HEAD");
+        targetHead = advanceBranch(fix, "delivery", (tree) => {
+          fs.writeFileSync(path.join(tree, "app", "example.js"), "target v1\n");
+          fs.writeFileSync(path.join(tree, "app", "target-extra.txt"), "target extra\n");
+        }, "Target conflicting change");
+        report("commit", { summary: "commit 1" });
+      } else {
+        git(task.tree, ["commit", "-m", "Merge target"]);
+        report("commit", { summary: "commit 2" });
+      }
+    } else if (context.stage === "merge") {
+      git(task.tree, ["merge", "--no-ff", "--no-edit", context.approvedHead]);
+      report("merge");
+    }
+    return {};
+  }, { publish: { skipHumanReview: true } });
+  const id = fix.mission.id;
+  let mission = await waitFor(fix, id, (item) => Boolean(item.conflict) && item.execution === "recover" && !item.active);
+  assert.equal(mission.stage, "development");
+  assert.equal(mission.conflict.base, firstCommit);
+  assert.equal(mission.conflict.target, targetHead);
+  assert.equal(mission.roundBase, firstCommit);
+  assert.equal(mission.devBase, targetHead);
+  assert.match(mission.error, /fixture conflict dev crashed/);
+  assert.equal(fs.readFileSync(path.join(devTreePath, "app", "example.js"), "utf8"), "partial fix\n");
+  assert.equal(git(devTreePath, ["rev-parse", "--verify", "MERGE_HEAD"]).trim(), targetHead);
+  assert.ok(git(devTreePath, ["ls-files", "-u"]).trim().length > 0);
+  const restartBase = firstCommit;
+  const restartTarget = targetHead;
+  const restartTree = devTreePath;
+  const restored = fix.reload();
+  mission = restored.get(id);
+  assert.equal(mission.execution, "recover");
+  assert.equal("active" in mission, false);
+  assert.equal(mission.stage, "development");
+  assert.equal(mission.conflict.base, restartBase);
+  assert.equal(mission.conflict.target, restartTarget);
+  assert.equal(mission.roundBase, restartBase);
+  assert.equal(mission.devBase, restartTarget);
+  assert.equal(fs.readFileSync(path.join(restartTree, "app", "example.js"), "utf8"), "partial fix\n");
+  assert.equal(git(restartTree, ["rev-parse", "--verify", "MERGE_HEAD"]).trim(), restartTarget);
+  restored.retry(id);
+  mission = await waitFor(fix, id, (item) => item.cleanup === "已清理");
+  assert.equal(devConflictRuns, 2);
+  assert.equal(commitRuns, 2);
+  assert.equal(mission.status, "已完成");
+  assert.equal(git(fix.repository, ["show", "delivery:app/example.js"]), "feature v1 + target\n");
+  assert.equal(git(fix.repository, ["show", "delivery:app/target-extra.txt"]), "target extra\n");
+  assert.equal(mission.history.filter((entry) => entry.text.includes("合并冲突，已回退到开发阶段")).length, 1);
+  assert.ok(mission.history.some((entry) => entry.text.includes("开发中等待恢复")));
+});
+
+test("conflict commit verification rejects wrong parent order and mismatched tree", async (t) => {
+  let firstApproved;
+  let targetHead;
+  let commitRuns = 0;
+  let devConflictRuns = 0;
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    const report = (action, fields = {}) => workflow.report(task.runId, {
+      requestId: task.runId + ":" + action + ":" + (fields.summary || action),
+      action, summary: action, ...fields,
+    });
+    if (context.stage === "design") {
+      report("design", { markdown: "# Verify plan" });
+    } else if (context.stage === "development") {
+      if (!context.conflict) {
+        fs.writeFileSync(path.join(task.cwd, "example.js"), "feature v1\n");
+        report("development", { tests: "dev1" });
+      } else {
+        devConflictRuns++;
+        let failed = false;
+        try { git(task.tree, ["merge", "--no-ff", "--no-commit", targetHead]); } catch { failed = true; }
+        assert.equal(failed, true);
+        fs.writeFileSync(path.join(task.tree, "app", "example.js"), "feature v1 + target\n");
+        git(task.tree, ["add", "-A"]);
+        report("development", { tests: "resolved" });
+      }
+    } else if (context.stage === "acceptance") {
+      report("acceptance", { decision: "pass", summary: "Accepted" });
+    } else if (context.stage === "commit") {
+      commitRuns++;
+      if (commitRuns === 1) {
+        git(task.tree, ["add", "-A"]);
+        git(task.tree, ["commit", "-m", "Feature v1"]);
+        firstApproved = commit(task.tree, "HEAD");
+        targetHead = advanceBranch(fix, "delivery", (tree) => {
+          fs.writeFileSync(path.join(tree, "app", "example.js"), "target v1\n");
+          fs.writeFileSync(path.join(tree, "app", "target-extra.txt"), "target extra\n");
+        }, "Target conflicting change");
+        report("commit", { summary: "commit 1" });
+      } else {
+        const mission = workflow.get(context.id);
+        const candidate = mission.candidate;
+        assert.deepEqual(candidate.parents, [firstApproved, targetHead]);
+        const wrongParent = git(task.tree, [
+          "commit-tree", candidate.tree, "-p", targetHead, "-p", firstApproved, "-m", "Wrong parent order",
+        ]).trim();
+        git(task.tree, ["reset", "--hard", wrongParent]);
+        assert.throws(() => workflow.report(task.runId, {
+          requestId: "wrong-parent", action: "commit", summary: "Wrong parent",
+        }), /提交内容或父提交与 SE 验收通过的候选不一致/);
+        let current = workflow.get(context.id);
+        assert.equal(current.stage, "commit");
+        assert.equal(current.reviews.length, 2);
+        resetMergeState(task.tree, firstApproved);
+        let failed = false;
+        try { git(task.tree, ["merge", "--no-ff", "--no-commit", targetHead]); } catch { failed = true; }
+        assert.equal(failed, true);
+        fs.writeFileSync(path.join(task.tree, "app", "example.js"), "feature v1 + target\n");
+        git(task.tree, ["add", "-A"]);
+        fs.writeFileSync(path.join(task.tree, "app", "example.js"), "feature v1 + target\nwrong tree\n");
+        git(task.tree, ["add", "-A"]);
+        const wrongTree = git(task.tree, ["write-tree"]).trim();
+        const wrongTreeCommit = git(task.tree, [
+          "commit-tree", wrongTree, "-p", firstApproved, "-p", targetHead, "-m", "Wrong tree",
+        ]).trim();
+        git(task.tree, ["reset", "--hard", wrongTreeCommit]);
+        assert.throws(() => workflow.report(task.runId, {
+          requestId: "wrong-tree", action: "commit", summary: "Wrong tree",
+        }), /提交内容或父提交与 SE 验收通过的候选不一致/);
+        current = workflow.get(context.id);
+        assert.equal(current.stage, "commit");
+        assert.equal(current.reviews.length, 2);
+        resetMergeState(task.tree, firstApproved);
+        failed = false;
+        try { git(task.tree, ["merge", "--no-ff", "--no-commit", targetHead]); } catch { failed = true; }
+        assert.equal(failed, true);
+        fs.writeFileSync(path.join(task.tree, "app", "example.js"), "feature v1 + target\n");
+        git(task.tree, ["add", "-A"]);
+        assert.equal(git(task.tree, ["write-tree"]).trim(), candidate.tree);
+        git(task.tree, ["commit", "-m", "Merge target"]);
+        const state = report("commit", { summary: "commit 2" });
+        assert.equal(state.status, "待合并");
+        assert.equal(state.execution, "queued");
+      }
+    } else if (context.stage === "merge") {
+      git(task.tree, ["merge", "--no-ff", "--no-edit", context.approvedHead]);
+      report("merge");
+    }
+    return {};
+  }, { publish: { skipHumanReview: true } });
+  const id = fix.mission.id;
+  const mission = await waitFor(fix, id, (item) => item.cleanup === "已清理");
+  assert.equal(devConflictRuns, 1);
+  assert.equal(commitRuns, 2);
+  assert.equal(mission.status, "已完成");
+  assert.equal(mission.conflict, undefined);
+  const finals = mission.reviews.filter((review) => review.kind === "final");
+  assert.equal(finals.length, 2);
+  assert.equal(finals[1].base, targetHead);
+  assert.equal(finals[1].roundBase, firstApproved);
+  assert.equal(git(mission.repo.root, ["show", "-s", "--format=%P", finals[1].head]).trim(), firstApproved + " " + targetHead);
+  assert.equal(git(fix.repository, ["show", "delivery:app/example.js"]), "feature v1 + target\n");
+  assert.equal(git(fix.repository, ["show", "delivery:app/target-extra.txt"]), "target extra\n");
+});
+
+test("clean target advance does not fall back to development", async (t) => {
+  let firstApproved;
+  let targetHead;
+  let commitRuns = 0;
+  let mergeRuns = 0;
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    const report = (action, fields = {}) => workflow.report(task.runId, {
+      requestId: task.runId + ":" + action + ":" + (fields.summary || action),
+      action, summary: action, ...fields,
+    });
+    if (context.stage === "design") {
+      report("design", { markdown: "# Clean plan" });
+    } else if (context.stage === "development") {
+      fs.writeFileSync(path.join(task.cwd, "example.js"), "feature clean\n");
+      report("development", { tests: "dev" });
+    } else if (context.stage === "acceptance") {
+      report("acceptance", { decision: "pass", summary: "Accepted" });
+    } else if (context.stage === "commit") {
+      commitRuns++;
+      git(task.tree, ["add", "-A"]);
+      git(task.tree, ["commit", "-m", "Feature clean"]);
+      firstApproved = commit(task.tree, "HEAD");
+      targetHead = advanceBranch(fix, "delivery", (tree) => {
+        fs.writeFileSync(path.join(tree, "app", "other.txt"), "target clean\n");
+      }, "Clean target advance");
+      report("commit", { summary: "commit" });
+    } else if (context.stage === "merge") {
+      mergeRuns++;
+      assert.equal(context.approvedHead, firstApproved);
+      assert.equal(context.mergeBase, targetHead);
+      const mission = workflow.get(context.id);
+      assert.deepEqual(mission.integration, { base: targetHead, head: firstApproved });
+      git(task.tree, ["merge", "--no-ff", "--no-edit", context.approvedHead]);
+      report("merge");
+    }
+    return {};
+  }, { publish: { skipHumanReview: true } });
+  const id = fix.mission.id;
+  const mission = await waitFor(fix, id, (item) => item.cleanup === "已清理");
+  assert.equal(commitRuns, 1);
+  assert.equal(mergeRuns, 1);
+  assert.equal(mission.status, "已完成");
+  assert.equal(mission.conflict, undefined);
+  assert.equal(mission.approvedHead, firstApproved);
+  assert.equal(mission.history.filter((entry) => entry.text.includes("合并冲突，已回退到开发阶段")).length, 0);
+  assert.equal(git(fix.repository, ["show", "delivery:app/example.js"]), "feature clean\n");
+  assert.equal(git(fix.repository, ["show", "delivery:app/other.txt"]), "target clean\n");
+  assert.equal(fs.existsSync(mission.paths.integration), false);
+});
+
+test("target branch checked out remains an ordinary merge failure without conflict fallback", async (t) => {
+  let firstApproved;
+  let targetHead;
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    const report = (action, fields = {}) => workflow.report(task.runId, {
+      requestId: task.runId + ":" + action + ":" + (fields.summary || action),
+      action, summary: action, ...fields,
+    });
+    if (context.stage === "design") {
+      report("design", { markdown: "# Checked out plan" });
+    } else if (context.stage === "development") {
+      fs.writeFileSync(path.join(task.cwd, "example.js"), "feature v1\n");
+      report("development", { tests: "dev" });
+    } else if (context.stage === "acceptance") {
+      report("acceptance", { decision: "pass", summary: "Accepted" });
+    } else if (context.stage === "commit") {
+      git(task.tree, ["add", "-A"]);
+      git(task.tree, ["commit", "-m", "Feature v1"]);
+      firstApproved = commit(task.tree, "HEAD");
+      targetHead = advanceBranch(fix, "delivery", (tree) => {
+        fs.writeFileSync(path.join(tree, "app", "example.js"), "target v1\n");
+      }, "Target conflicting change");
+      git(fix.repository, ["switch", "delivery"]);
+      report("commit", { summary: "commit" });
+    }
+    return {};
+  }, { publish: { skipHumanReview: true } });
+  const workflow = fix.workflow();
+  workflow.setSettings({ architect: "se", developer: "dev", retries: 0 });
+  const id = fix.mission.id;
+  const mission = await waitFor(fix, id, (item) => item.execution === "blocked");
+  assert.equal(mission.stage, "merge");
+  assert.equal(mission.execution, "blocked");
+  assert.match(mission.error, /目标分支已在其他工作树检出/);
+  assert.equal(mission.conflict, undefined);
+  assert.equal(mission.approvedHead, firstApproved);
+  assert.equal(commit(fix.repository, "delivery"), targetHead);
+  assert.equal(mission.history.filter((entry) => entry.text.includes("合并冲突，已回退到开发阶段")).length, 0);
+});
+
+test("merge role blocked report falls back when server confirms target conflict", async (t) => {
+  let firstApproved;
+  let targetHead;
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    const report = (action, fields = {}) => workflow.report(task.runId, {
+      requestId: task.runId + ":" + action + ":" + task.runId + action + (fields.summary || ""),
+      action, summary: action, ...fields,
+    });
+    if (context.stage === "design") {
+      report("design", { markdown: "# Blocked plan" });
+    } else if (context.stage === "development") {
+      if (!context.conflict) {
+        fs.writeFileSync(path.join(task.cwd, "example.js"), "feature v1\n");
+        report("development", { tests: "dev" });
+      } else {
+        report("blocked", { summary: "Stop after fallback" });
+      }
+    } else if (context.stage === "acceptance") {
+      report("acceptance", { decision: "pass", summary: "Accepted" });
+    } else if (context.stage === "commit") {
+      git(task.tree, ["add", "-A"]);
+      git(task.tree, ["commit", "-m", "Feature v1"]);
+      firstApproved = commit(task.tree, "HEAD");
+      report("commit", { summary: "commit" });
+    } else if (context.stage === "merge") {
+      targetHead = advanceBranch(fix, "delivery", (tree) => {
+        fs.writeFileSync(path.join(tree, "app", "example.js"), "target blocked conflict\n");
+      }, "Target conflicting change");
+      const state = report("blocked", { summary: "Merge blocked" });
+      assert.equal(state.status, "待开发");
+      assert.equal(state.execution, "queued");
+      const mission = workflow.get(context.id);
+      assert.equal(mission.conflict.base, firstApproved);
+      assert.equal(mission.conflict.target, targetHead);
+      assert.equal(mission.approvedHead, undefined);
+      assert.equal(commit(fix.repository, "delivery"), targetHead);
+      assert.ok(!mission.history.some((entry) => entry.text.startsWith("执行阻塞")));
+      assert.ok(mission.history.some((entry) => entry.text.includes("合并角色报告阻塞时确认目标分支冲突")));
+    }
+    return {};
+  }, { publish: { skipHumanReview: true } });
+  const id = fix.mission.id;
+  const mission = await waitFor(fix, id, (item) =>
+    item.execution === "blocked" && item.stage === "development" && item.conflict?.target === targetHead);
+  assert.equal(mission.error, "Stop after fallback");
+  assert.equal(mission.conflict.base, firstApproved);
+  assert.equal(commit(fix.repository, "delivery"), targetHead);
+  assert.equal(mission.history.filter((entry) => entry.text.includes("合并冲突，已回退到开发阶段")).length, 1);
+});
+
+test("merge role blocked report without conflict preserves blocked semantics", async (t) => {
+  let firstApproved;
+  let targetBase;
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    const report = (action, fields = {}) => workflow.report(task.runId, {
+      requestId: task.runId + ":" + action + ":" + task.runId + action + (fields.summary || ""),
+      action, summary: action, ...fields,
+    });
+    if (context.stage === "design") {
+      report("design", { markdown: "# Manual blocked plan" });
+    } else if (context.stage === "development") {
+      fs.writeFileSync(path.join(task.cwd, "example.js"), "feature v1\n");
+      report("development", { tests: "dev" });
+    } else if (context.stage === "acceptance") {
+      report("acceptance", { decision: "pass", summary: "Accepted" });
+    } else if (context.stage === "commit") {
+      git(task.tree, ["add", "-A"]);
+      git(task.tree, ["commit", "-m", "Feature v1"]);
+      firstApproved = commit(task.tree, "HEAD");
+      report("commit", { summary: "commit" });
+    } else if (context.stage === "merge") {
+      const state = report("blocked", { summary: "Manual merge issue" });
+      assert.equal(state.execution, "blocked");
+      const mission = workflow.get(context.id);
+      assert.equal(mission.approvedHead, firstApproved);
+      assert.equal(mission.conflict, undefined);
+    }
+    return {};
+  }, { publish: { skipHumanReview: true } });
+  targetBase = fix.mission.repo.base;
+  const id = fix.mission.id;
+  const mission = await waitFor(fix, id, (item) => item.execution === "blocked" && item.stage === "merge");
+  assert.equal(mission.error, "Manual merge issue");
+  assert.equal(mission.conflict, undefined);
+  assert.equal(mission.approvedHead, firstApproved);
+  assert.equal(commit(fix.repository, "delivery"), targetBase);
+  assert.equal(mission.history.filter((entry) => entry.text.includes("合并冲突，已回退到开发阶段")).length, 0);
+  assert.ok(mission.history.some((entry) => entry.text.includes("执行阻塞")));
+});
+
+test("merge failure recovery returns to development when target conflicts", async (t) => {
+  let firstApproved;
+  let targetHead;
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    const report = (action, fields = {}) => workflow.report(task.runId, {
+      requestId: task.runId + ":" + action + ":" + task.runId + action + (fields.summary || ""),
+      action, summary: action, ...fields,
+    });
+    if (context.stage === "design") {
+      report("design", { markdown: "# Recovery plan" });
+    } else if (context.stage === "development") {
+      if (!context.conflict) {
+        fs.writeFileSync(path.join(task.cwd, "example.js"), "feature v1\n");
+        report("development", { tests: "dev" });
+      } else {
+        report("blocked", { summary: "Stop after recovery fallback" });
+      }
+    } else if (context.stage === "acceptance") {
+      report("acceptance", { decision: "pass", summary: "Accepted" });
+    } else if (context.stage === "commit") {
+      git(task.tree, ["add", "-A"]);
+      git(task.tree, ["commit", "-m", "Feature v1"]);
+      firstApproved = commit(task.tree, "HEAD");
+      report("commit", { summary: "commit" });
+    } else if (context.stage === "merge") {
+      targetHead = advanceBranch(fix, "delivery", (tree) => {
+        fs.writeFileSync(path.join(tree, "app", "example.js"), "target recovery conflict\n");
+      }, "Target conflicting change");
+      throw new Error("fixture merge crashed");
+    }
+    return {};
+  }, { publish: { skipHumanReview: true } });
+  const id = fix.mission.id;
+  const mission = await waitFor(fix, id, (item) =>
+    item.execution === "blocked" && item.stage === "development" && item.conflict?.target === targetHead);
+  assert.equal(mission.error, "Stop after recovery fallback");
+  assert.equal(mission.conflict.base, firstApproved);
+  assert.equal(mission.conflict.target, targetHead);
+  assert.equal(commit(fix.repository, "delivery"), targetHead);
+  const fallback = mission.history.filter((entry) => entry.text.includes("合并冲突，已回退到开发阶段"));
+  assert.equal(fallback.length, 1);
+  assert.match(fallback[0].text, /恢复原因：合并失败恢复时确认目标分支冲突/);
+  assert.ok(!mission.history.some((entry) => entry.text.includes("合并中等待恢复")));
+});
+
+test("directory rename split conflict returns to development and keeps target ref", async (t) => {
+  let firstApproved;
+  let targetHead;
+  let commitRuns = 0;
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    const report = (action, fields = {}) => workflow.report(task.runId, {
+      requestId: task.runId + ":" + action,
+      action, summary: action, ...fields,
+    });
+    if (context.stage === "design") {
+      report("design", { markdown: "# Directory split plan" });
+    } else if (context.stage === "development") {
+      if (!context.conflict) {
+        const directory = path.join(task.cwd, "x");
+        fs.mkdirSync(directory, { recursive: true });
+        fs.writeFileSync(path.join(directory, "c"), "feature c\n");
+        report("development", { tests: "dev" });
+      } else {
+        assert.equal(context.conflict.base, firstApproved);
+        assert.equal(context.conflict.target, targetHead);
+        assert.ok(context.conflict.paths.includes("app/x"));
+        assert.equal(commit(fix.repository, "delivery"), targetHead);
+        let failed = false;
+        try { git(task.tree, ["merge", "--no-ff", "--no-commit", targetHead]); } catch { failed = true; }
+        assert.equal(failed, true);
+        assert.equal(fs.existsSync(path.join(task.tree, "app", "x", "c")), true);
+        assert.equal(git(task.tree, ["ls-files", "-u"]).trim(), "");
+        report("blocked", { summary: "Stop after directory split fallback" });
+      }
+    } else if (context.stage === "acceptance") {
+      report("acceptance", { decision: "pass", summary: "Accepted" });
+    } else if (context.stage === "commit") {
+      commitRuns++;
+      git(task.tree, ["add", "-A"]);
+      git(task.tree, ["commit", "-m", "Add x/c"]);
+      firstApproved = commit(task.tree, "HEAD");
+      targetHead = advanceBranch(fix, "delivery", (tree) => {
+        fs.mkdirSync(path.join(tree, "app", "y"), { recursive: true });
+        fs.mkdirSync(path.join(tree, "app", "z"), { recursive: true });
+        git(tree, ["mv", "app/x/a", "app/y/a"]);
+        git(tree, ["mv", "app/x/b", "app/z/b"]);
+        fs.rmSync(path.join(tree, "app", "x"), { recursive: true, force: true });
+      }, "Split x directory");
+      report("commit", { summary: "commit" });
+    }
+    return {};
+  }, {
+    publish: { skipHumanReview: true },
+    init(_repository, subdir) {
+      fs.mkdirSync(path.join(subdir, "x"), { recursive: true });
+      fs.writeFileSync(path.join(subdir, "x", "a"), "a\n");
+      fs.writeFileSync(path.join(subdir, "x", "b"), "b\n");
+    },
+  });
+  const id = fix.mission.id;
+  const mission = await waitFor(fix, id, (item) =>
+    item.execution === "blocked" && item.stage === "development" && item.conflict?.target === targetHead);
+  assert.equal(commitRuns, 1);
+  assert.equal(mission.error, "Stop after directory split fallback");
+  assert.equal(mission.conflict.base, firstApproved);
+  assert.equal(mission.conflict.target, targetHead);
+  assert.ok(mission.conflict.paths.includes("app/x"));
+  assert.equal(commit(fix.repository, "delivery"), targetHead);
+  assert.equal(mission.history.filter((entry) => entry.text.includes("合并冲突，已回退到开发阶段")).length, 1);
+  assert.ok(mission.history.some((entry) => entry.text.includes("恢复原因：合并派发预检确认目标分支与获批提交冲突")));
+  assert.equal(mission.approvedHead, undefined);
+});
+
+test("mixed rename and directory split conflict reports only real conflict paths", async (t) => {
+  let firstApproved;
+  let targetHead;
+  let commitRuns = 0;
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    const report = (action, fields = {}) => workflow.report(task.runId, {
+      requestId: task.runId + ":" + action,
+      action, summary: action, ...fields,
+    });
+    if (context.stage === "design") {
+      report("design", { markdown: "# Mixed conflict plan" });
+    } else if (context.stage === "development") {
+      if (!context.conflict) {
+        git(task.tree, ["mv", "app/a-old", "app/a-feature"]);
+        fs.writeFileSync(path.join(task.cwd, "x", "c"), "feature c\n");
+        fs.writeFileSync(path.join(task.cwd, "clean.txt"), "line1\nline2\nfeature3\n");
+        report("development", { tests: "dev" });
+      } else {
+        assert.equal(context.conflict.base, firstApproved);
+        assert.equal(context.conflict.target, targetHead);
+        assert.ok(context.conflict.paths.includes("app/x"));
+        assert.ok(!context.conflict.paths.includes("app/clean.txt"));
+        assert.deepEqual(
+          [...context.conflict.paths].sort(),
+          ["app/a-feature", "app/a-old", "app/a-target", "app/x"],
+        );
+        for (const conflictPath of context.conflict.paths) {
+          assert.ok(!conflictPath.includes("CONFLICT"));
+          assert.ok(!conflictPath.includes("\n"));
+          assert.ok(!conflictPath.includes(" renamed "));
+        }
+        assert.equal(commit(fix.repository, "delivery"), targetHead);
+        report("blocked", { summary: "Stop after mixed conflict fallback" });
+      }
+    } else if (context.stage === "acceptance") {
+      report("acceptance", { decision: "pass", summary: "Accepted" });
+    } else if (context.stage === "commit") {
+      commitRuns++;
+      git(task.tree, ["add", "-A"]);
+      git(task.tree, ["commit", "-m", "Feature rename and add x/c"]);
+      firstApproved = commit(task.tree, "HEAD");
+      targetHead = advanceBranch(fix, "delivery", (tree) => {
+        fs.mkdirSync(path.join(tree, "app", "y"), { recursive: true });
+        fs.mkdirSync(path.join(tree, "app", "z"), { recursive: true });
+        git(tree, ["mv", "app/a-old", "app/a-target"]);
+        git(tree, ["mv", "app/x/a", "app/y/a"]);
+        git(tree, ["mv", "app/x/b", "app/z/b"]);
+        fs.rmSync(path.join(tree, "app", "x"), { recursive: true, force: true });
+        fs.writeFileSync(path.join(tree, "app", "clean.txt"), "target1\nline2\nline3\n");
+      }, "Rename a-old and split x directory");
+      report("commit", { summary: "commit" });
+    }
+    return {};
+  }, {
+    publish: { skipHumanReview: true },
+    init(_repository, subdir) {
+      fs.writeFileSync(path.join(subdir, "a-old"), "old\n");
+      fs.mkdirSync(path.join(subdir, "x"), { recursive: true });
+      fs.writeFileSync(path.join(subdir, "x", "a"), "a\n");
+      fs.writeFileSync(path.join(subdir, "x", "b"), "b\n");
+      fs.writeFileSync(path.join(subdir, "clean.txt"), "line1\nline2\nline3\n");
+    },
+  });
+  const id = fix.mission.id;
+  const mission = await waitFor(fix, id, (item) =>
+    item.execution === "blocked" && item.stage === "development" && item.conflict?.target === targetHead);
+  assert.equal(commitRuns, 1);
+  assert.equal(mission.error, "Stop after mixed conflict fallback");
+  assert.equal(mission.conflict.base, firstApproved);
+  assert.equal(mission.conflict.target, targetHead);
+  assert.deepEqual(
+    [...mission.conflict.paths].sort(),
+    ["app/a-feature", "app/a-old", "app/a-target", "app/x"],
+  );
+  assert.equal(commit(fix.repository, "delivery"), targetHead);
+  assert.equal(mission.history.filter((entry) => entry.text.includes("合并冲突，已回退到开发阶段")).length, 1);
+  assert.ok(mission.history.some((entry) => entry.text.includes("冲突路径：") && entry.text.includes("app/x")));
+  assert.equal(mission.approvedHead, undefined);
 });
