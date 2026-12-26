@@ -65,11 +65,37 @@
     return mission.execution === "queued" && (mission.dependencies || []).some((dependency) => dependency.execution !== "done");
   }
 
-  function displayStatus(mission) {
+  function statusFor(mission, waitingText) {
     if (mission.execution === "blocked") return "执行阻塞";
     if (mission.execution === "paused") return "已暂停";
-    if (waitingForDependencies(mission)) return "等待前置 Mission";
+    if (waitingForDependencies(mission)) return waitingText;
     return mission.status;
+  }
+
+  function displayStatus(mission) {
+    return statusFor(mission, "等待前置 Mission");
+  }
+
+  function tableStatus(mission) {
+    return statusFor(mission, "等待");
+  }
+
+  function formatMissionNumber(number) {
+    return Number.isInteger(number) && number > 0 ? "M#" + String(number).padStart(2, "0") : "";
+  }
+
+  function dependencyNumbers(mission) {
+    const dependencies = Array.isArray(mission.dependencies) ? mission.dependencies : [];
+    if (dependencies.length) {
+      return dependencies.map((dependency) => {
+        const number = formatMissionNumber(dependency?.number);
+        if (!number || (dependency.status == null && dependency.execution == null)) return "不可用";
+        return number;
+      }).join(", ");
+    }
+    const ids = Array.isArray(mission.dependencyIds) ? mission.dependencyIds : [];
+    if (!ids.length) return "-";
+    return ids.map(() => "不可用").join(", ");
   }
 
   function dependencyStatus(dependency) {
@@ -149,7 +175,7 @@
 
   function renderList() {
     listSignature = JSON.stringify(model.missions);
-    const statuses = new Set(model.missions.map(displayStatus));
+    const statuses = new Set(model.missions.map(tableStatus));
     if (statusFilter && !statuses.has(statusFilter)) statusFilter = "";
     const filter = element("select", { "aria-label": "筛选 Mission 状态" }, element("option", { value: "" }, "所有状态"));
     for (const name of statuses) filter.append(element("option", { value: name }, name));
@@ -162,7 +188,7 @@
       roleFilter ? button(roleName(roleFilter) + " · 清除筛选", () => { roleFilter = ""; renderList(); }) : null,
     ));
     const rows = model.missions.filter((item) =>
-      (!statusFilter || displayStatus(item) === statusFilter) &&
+      (!statusFilter || tableStatus(item) === statusFilter) &&
       (!roleFilter || item.completions.some((entry) => entry.roleId === roleFilter)));
     if (!rows.length) {
       body.append(hint(roleFilter ? "该角色暂无完成任务" : "暂无 Mission"));
@@ -176,13 +202,17 @@
     }
     const table = element("table", { class: "mission-table" });
     table.append(element("thead", {}, element("tr", {},
-      ...["Mission", "阶段", "目标分支", roleFilter ? "已完成任务" : "会话"].map((title) => element("th", { scope: "col" }, title)))));
+      ...["Mission", "阶段", "前置 Mission", "目标分支", roleFilter ? "已完成任务" : "会话"].map((title) => element("th", { scope: "col" }, title)))));
     const rowsElement = element("tbody");
     for (const mission of rows) {
-      const status = displayStatus(mission);
+      const status = tableStatus(mission);
+      const number = formatMissionNumber(mission.number);
       rowsElement.append(element("tr", {},
-        element("td", {}, button(mission.title, () => openDetail(mission.id))),
+        element("td", {},
+          number ? element("span", { class: "mission-number" }, number) : null,
+          button(mission.title, () => openDetail(mission.id))),
         element("td", {}, element("span", { class: "mission-status" }, status), mission.error ? hint(mission.error) : null),
+        element("td", { class: "mission-dependencies" }, dependencyNumbers(mission)),
         element("td", { title: mission.directory }, mission.branch),
         element("td", {}, roleFilter
           ? mission.completions.filter((entry) => entry.roleId === roleFilter).map((entry) => types[entry.kind]).join("、")

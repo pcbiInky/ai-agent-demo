@@ -330,7 +330,9 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   await until(() => field("title")?.value === "First draft", "draft still loadable after publish");
   await until(() => field("branch")?.value === "target", "draft branch still loadable after publish");
   assert.equal(published.skipHumanReview, false);
+  assert.equal(published.number, 1);
   const route = "/api/missions/" + published.id;
+  assert.equal((await json(route)).number, published.number);
   async function waitMission(id, predicate) {
     const missionRoute = "/api/missions/" + id;
     for (let i = 0; i < 400; i++) {
@@ -393,23 +395,31 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
     title: "Gate demo", requirement: "Blocked by HTTP demo", criteria: "Waits",
     directory: repo, branch: "target", dependencyIds: [published.id],
   });
+  assert.equal(gate.number, 2);
+  assert.equal(gate.dependencies[0].number, published.number);
   assert.deepEqual(gate.dependencyIds, [published.id]);
   assert.equal(gate.dependencies.length, 1);
   assert.equal(gate.dependencies[0].id, published.id);
   assert.equal(gate.dependencies[0].title, "HTTP demo");
-  for (const field of ["id", "title", "status", "execution"]) assert.ok(field in gate.dependencies[0]);
+  for (const field of ["id", "title", "status", "execution", "number"]) assert.ok(field in gate.dependencies[0]);
   const waiting = await json("/api/missions", "POST", {
     title: "Waiting demo", requirement: "Blocked by duplicates", criteria: "Waits",
     directory: repo, branch: "target", dependencyIds: [published.id, gate.id, published.id],
   });
+  assert.equal(waiting.number, 3);
   assert.deepEqual(waiting.dependencyIds, [published.id, gate.id]);
   assert.deepEqual(waiting.dependencies.map((item) => item.id), [published.id, gate.id]);
+  assert.deepEqual(waiting.dependencies.map((item) => item.number), [published.number, gate.number]);
   const listed = await json("/api/missions");
   const listedWaiting = listed.missions.find((item) => item.id === waiting.id);
+  assert.equal(listedWaiting.number, waiting.number);
   assert.deepEqual(listedWaiting.dependencyIds, [published.id, gate.id]);
   assert.deepEqual(listedWaiting.dependencies.map((item) => item.id), [published.id, gate.id]);
-  assert.ok(listedWaiting.dependencies.every((item) => ["id", "title", "status", "execution"].every((field) => field in item)));
+  assert.deepEqual(listedWaiting.dependencies.map((item) => item.number), [published.number, gate.number]);
+  assert.ok(listedWaiting.dependencies.every((item) => ["id", "title", "status", "execution", "number"].every((field) => field in item)));
   const waitingDetail = await json("/api/missions/" + waiting.id);
+  assert.equal(waitingDetail.number, waiting.number);
+  assert.deepEqual(waitingDetail.dependencies.map((item) => item.number), [published.number, gate.number]);
   assert.equal(waitingDetail.dependencies[0].status, design.status);
   assert.equal(waitingDetail.dependencies[0].execution, design.execution);
   assert.equal(waitingDetail.dependencies[1].execution, "queued");
@@ -417,16 +427,28 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
     title: "Last waiting", requirement: "Released by HTTP demo", criteria: "Runs after dependency",
     directory: repo, branch: "dep-target", dependencyIds: [published.id], skipHumanReview: true,
   });
+  assert.equal(lastWaiting.number, 4);
+  assert.equal(lastWaiting.dependencies[0].number, published.number);
+  assert.equal((await json("/api/missions/" + gate.id)).number, gate.number);
+  assert.equal((await json("/api/missions/" + lastWaiting.id)).number, lastWaiting.number);
   const rowFor = (title) => [...document.querySelectorAll("#mission-body tbody tr")]
     .find((row) => row.querySelector("td button")?.textContent === title);
+  const cellsFor = (title) => [...rowFor(title).querySelectorAll("td")];
   document.querySelector("#mission-table-open").click();
   await until(() => [...document.querySelectorAll("#mission-body tbody tr")]
     .some((row) => row.querySelector("td button")?.textContent === "Waiting demo"), "mission list rows");
-  assert.match(rowFor("Waiting demo").textContent, /等待前置 Mission/);
-  assert.match(rowFor("Gate demo").textContent, /等待前置 Mission/);
+  assert.deepEqual([...document.querySelectorAll("#mission-body thead th")].map((th) => th.textContent),
+    ["Mission", "阶段", "前置 Mission", "目标分支", "会话"]);
+  assert.equal(rowFor("Waiting demo").querySelector(".mission-status").textContent, "等待");
+  assert.equal(rowFor("Gate demo").querySelector(".mission-status").textContent, "等待");
+  assert.match(cellsFor("Waiting demo")[0].textContent, /M#03/);
+  assert.equal(cellsFor("Waiting demo")[0].querySelector("button").textContent, "Waiting demo");
+  assert.equal(cellsFor("HTTP demo")[2].textContent, "-");
+  assert.equal(cellsFor("Gate demo")[2].textContent, "M#01");
+  assert.equal(cellsFor("Waiting demo")[2].textContent, "M#01, M#02");
   const statusSelect = document.querySelector('select[aria-label="筛选 Mission 状态"]');
-  assert.ok([...statusSelect.options].some((option) => option.value === "等待前置 Mission"));
-  statusSelect.value = "等待前置 Mission";
+  assert.ok([...statusSelect.options].some((option) => option.value === "等待"));
+  statusSelect.value = "等待";
   statusSelect.dispatchEvent(new dom.window.Event("change"));
   assert.ok(rowFor("Waiting demo"));
   assert.ok(rowFor("Gate demo"));
@@ -478,7 +500,13 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   assert.equal(created.dependencyIds.length, 2);
   assert.ok(created.dependencyIds.includes(published.id));
   assert.ok(created.dependencyIds.includes(gate.id));
+  assert.equal(created.number, 5);
   assert.deepEqual(created.dependencies.map((item) => item.id), created.dependencyIds);
+  const numbersById = new Map([[published.id, published.number], [gate.id, gate.number]]);
+  assert.deepEqual(
+    created.dependencies.map((item) => item.number),
+    created.dependencyIds.map((id) => numbersById.get(id)),
+  );
   assert.match(document.querySelector("#mission-body").textContent, /等待前置 Mission/);
   for (const mission of [created, gate, waiting]) {
     const paused = await json("/api/missions/" + mission.id + "/pause", "POST", {});
@@ -496,19 +524,23 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   document.querySelector("#mission-table-open").click();
   await until(() => rowFor("Last waiting"), "last waiting row");
   const waitingFilter = document.querySelector('select[aria-label="筛选 Mission 状态"]');
-  waitingFilter.value = "等待前置 Mission";
+  waitingFilter.value = "等待";
   waitingFilter.dispatchEvent(new dom.window.Event("change"));
   assert.ok(rowFor("Last waiting"));
+  assert.equal(rowFor("Last waiting").querySelector(".mission-status").textContent, "等待");
+  assert.equal(cellsFor("Last waiting")[2].textContent, "M#01");
   assert.equal(rowFor("HTTP demo"), undefined);
   await json(review, "POST", { decision: "pass" });
   const done = await wait((mission) => mission.cleanup === "已清理");
   await until(() => {
     const select = document.querySelector('select[aria-label="筛选 Mission 状态"]');
-    return select && ![...select.options].some((option) => option.value === "等待前置 Mission");
+    return select && ![...select.options].some((option) => option.value === "等待");
   }, "waiting filter option removed after polling");
   const polledSelect = document.querySelector('select[aria-label="筛选 Mission 状态"]');
   assert.equal(polledSelect.value, "");
   assert.ok(rowFor("Last waiting"));
+  assert.notEqual(rowFor("Last waiting").querySelector(".mission-status").textContent, "等待");
+  assert.equal(cellsFor("Last waiting")[2].textContent, "M#01");
   assert.ok(rowFor("HTTP demo"));
   assert.doesNotMatch(document.querySelector("#mission-body").textContent, /暂无 Mission/);
   const lastState = await waitMission(lastWaiting.id, (mission) => mission.execution === "done");

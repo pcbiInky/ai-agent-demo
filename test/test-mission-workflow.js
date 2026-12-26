@@ -1724,7 +1724,7 @@ function environment(t, runRole) {
 function autoRunner(log) {
   return async (workflow, task) => {
     task.onSpawn(0, false);
-    log.push({ id: task.missionId, stage: task.context.stage, title: task.context.title });
+    log.push({ id: task.missionId, stage: task.context.stage, title: task.context.title, number: task.context.number });
     const context = workflow.info(task.runId);
     const report = (action, fields = {}) => workflow.report(task.runId, {
       requestId: task.runId, action, summary: action, ...fields,
@@ -1763,6 +1763,7 @@ test("dependency input validation, dedupe, summaries and legacy records", async 
   const fix = environment(t, autoRunner(log));
   const workflow = fix.workflow();
   const root = fix.publish({ title: "Root mission" });
+  assert.equal(root.number, 1);
   assert.deepEqual(root.dependencyIds, []);
   assert.deepEqual(root.dependencies, []);
 
@@ -1786,9 +1787,10 @@ test("dependency input validation, dedupe, summaries and legacy records", async 
   assert.equal(workflow.dashboard().missions.length, 1);
 
   const child = fix.publish({ title: "Child mission", dependencyIds: [root.id, root.id] });
+  assert.equal(child.number, 2);
   assert.deepEqual(child.dependencyIds, [root.id]);
   assert.deepEqual(child.dependencies, [{
-    id: root.id, title: "Root mission", status: "待设计", execution: "queued",
+    id: root.id, title: "Root mission", status: "待设计", execution: "queued", number: 1,
   }]);
   const detail = workflow.get(child.id);
   assert.deepEqual(detail.dependencyIds, [root.id]);
@@ -1806,8 +1808,10 @@ test("dependency input validation, dedupe, summaries and legacy records", async 
   const restored = fix.reload();
   assert.deepEqual(restored.get(root.id).dependencyIds, []);
   assert.deepEqual(restored.get(root.id).dependencies, []);
+  assert.equal(restored.get(root.id).number, 1);
+  assert.equal(restored.get(child.id).number, 2);
   assert.deepEqual(restored.get(child.id).dependencies, [{
-    id: root.id, title: "Root mission", status: "待设计", execution: "queued",
+    id: root.id, title: "Root mission", status: "待设计", execution: "queued", number: 1,
   }]);
   const legacyDashboard = restored.dashboard().missions.find((mission) => mission.id === root.id);
   assert.deepEqual(legacyDashboard.dependencyIds, []);
@@ -1882,8 +1886,10 @@ test("missions wait for every prerequisite, skip without claiming resources, and
   assert.equal(mission.attempts, 1);
   assert.equal(mission.dependencyIds.length, 2);
   assert.ok(mission.dependencies.every((dependency) => dependency.execution === "done"));
+  assert.deepEqual(mission.dependencies.map((dependency) => dependency.number), [d1.number, d2.number]);
   assert.ok(log.some((entry) => entry.id === d1.id && entry.stage === "design"));
   assert.ok(log.some((entry) => entry.id === d2.id && entry.stage === "design"));
+  assert.equal(log.find((entry) => entry.id === waiting.id && entry.stage === "design").number, waiting.number);
   workflow.scan();
   workflow.scan();
   await delay(10);
@@ -1966,4 +1972,132 @@ test("final acceptance waits for merge and dependency releases while cleanup is 
   assert.equal(mission.attempts, 1);
   assert.ok(mission.dependencies.every((summary) => summary.execution === "done"));
   assert.equal(log.filter((entry) => entry.id === waiter.id && entry.stage === "design").length, 1);
+});
+
+test("mission numbers backfill legacy rows in insert order and continue across restarts", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mission-number-test-"));
+  const repository = path.join(tmp, "repository");
+  fs.mkdirSync(repository);
+  fs.writeFileSync(path.join(repository, "example.js"), "base\n");
+  git(repository, ["init", "-b", "main"]);
+  git(repository, ["config", "user.name", "Number test"]);
+  git(repository, ["config", "user.email", "number@example.test"]);
+  git(repository, ["add", "."]);
+  git(repository, ["commit", "-m", "base"]);
+  const storage = path.join(tmp, "missions.sqlite");
+  const legacy = new DatabaseSync(storage);
+  legacy.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE mission (id TEXT PRIMARY KEY, session_id TEXT UNIQUE, version INTEGER NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE mission_setting (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL);
+  `);
+  const legacyMission = (id, title) => ({
+    id, sessionId: null, version: 0, title, requirement: "旧需求", criteria: "旧标准",
+    repo: {
+      root: repository, commonDir: repository, directory: repository, subdir: "",
+      branch: "main", ref: "refs/heads/main", base: git(repository, ["rev-parse", "main"]).trim(),
+    },
+    roles: { architect: "se", developer: "dev" }, active: null, history: [], outbox: [], reviews: [], completions: [],
+    acceptanceTrees: [], contexts: {}, createdAt: 1, updatedAt: 2, stage: "design", status: "待设计",
+    execution: "paused", attempts: 0, nextAt: 0, error: null,
+    paths: { design: "d", development: "dev", integration: "i", feature: "f" },
+  });
+  for (const [id, title] of [["legacy-b", "B"], ["legacy-a", "A"], ["legacy-c", "C"]]) {
+    legacy.prepare("INSERT INTO mission VALUES (?, ?, ?, ?)").run(id, null, 0, JSON.stringify(legacyMission(id, title)));
+  }
+  legacy.close();
+
+  let workflow;
+  const setup = () => createMissionWorkflow({
+    storage,
+    getRole: (id) => ["se", "dev"].includes(id) ? { id, name: id, cli: "test" } : undefined,
+    openSession: () => {}, postEvent: () => {}, runRole: async () => ({}),
+  });
+  t.after(() => {
+    try { workflow?.close(); } catch {}
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const numbers = () => Object.fromEntries(workflow.dashboard().missions.map((mission) => [mission.id, mission.number]));
+  const expected = { "legacy-b": 1, "legacy-a": 2, "legacy-c": 3 };
+
+  workflow = setup();
+  workflow.setSettings({ architect: "se", developer: "dev" });
+  assert.deepEqual(numbers(), expected);
+  for (const [id, number] of Object.entries(expected)) {
+    assert.equal(workflow.get(id).number, number);
+  }
+  workflow.close();
+  workflow = null;
+  const afterMigration = new DatabaseSync(storage);
+  assert.deepEqual(
+    afterMigration.prepare("SELECT mission_id, number FROM mission_number ORDER BY number").all()
+      .map((row) => [row.mission_id, row.number]),
+    [["legacy-b", 1], ["legacy-a", 2], ["legacy-c", 3]],
+  );
+  afterMigration.close();
+
+  workflow = setup();
+  assert.deepEqual(numbers(), expected);
+  const published = workflow.publish({
+    title: "Legacy published", requirement: "Change example.js", criteria: "done",
+    directory: repository, branch: "main",
+  });
+  assert.equal(published.number, 4);
+  assert.equal(workflow.get(published.id).number, 4);
+  assert.equal(workflow.dashboard().missions.find((mission) => mission.id === published.id).number, 4);
+  workflow.close();
+  workflow = null;
+
+  const inspection = new DatabaseSync(storage);
+  const stored = JSON.parse(inspection.prepare("SELECT data FROM mission WHERE id = ?").get(published.id).data);
+  assert.ok(!Object.prototype.hasOwnProperty.call(stored, "number"));
+  assert.equal(inspection.prepare("SELECT number FROM mission_number WHERE mission_id = ?").get(published.id).number, 4);
+  inspection.exec("PRAGMA foreign_keys = ON");
+  inspection.prepare("DELETE FROM mission WHERE id = ?").run(published.id);
+  assert.equal(inspection.prepare("SELECT number FROM mission_number WHERE mission_id = ?").get(published.id), undefined);
+  inspection.close();
+
+  workflow = setup();
+  const next = workflow.publish({
+    title: "After deletion", requirement: "Change example.js", criteria: "done",
+    directory: repository, branch: "main",
+  });
+  assert.equal(next.number, 5);
+  assert.equal(workflow.get(next.id).number, 5);
+});
+
+test("drafts and failed publishes do not consume mission numbers", async (t) => {
+  const log = [];
+  const fix = environment(t, autoRunner(log));
+  const workflow = fix.workflow();
+  const first = fix.publish({ title: "First numbered" });
+  assert.equal(first.number, 1);
+  const draft = workflow.createDraft({
+    title: "Number draft", requirement: "draft", criteria: "draft", directory: fix.repository, branch: "delivery",
+  });
+  const updated = workflow.updateDraft(draft.id, {
+    title: "Number draft", requirement: "draft updated", criteria: "draft", directory: fix.repository, branch: "delivery",
+    version: draft.version,
+  });
+  assert.equal(updated.version, 2);
+  assert.equal(workflow.dashboard().missions.find((mission) => mission.id === first.id).number, 1);
+  const base = {
+    title: "Invalid publish", requirement: "Change example.js", criteria: "done",
+    directory: fix.repository, branch: "delivery",
+  };
+  for (const payload of [
+    { ...base, title: "" },
+    { ...base, dependencyIds: ["missing-mission"] },
+    { ...base, branch: "missing-branch" },
+  ]) {
+    assert.throws(() => workflow.publish(payload));
+  }
+  assert.equal(workflow.dashboard().missions.length, 1);
+  const second = fix.publish({ title: "Second numbered" });
+  assert.equal(second.number, 2);
+  const third = fix.publish({ title: "Third numbered" });
+  assert.equal(third.number, 3);
+  const db = new DatabaseSync(fix.storage);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM mission_number").get().count, 3);
+  db.close();
 });

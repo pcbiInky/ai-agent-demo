@@ -217,6 +217,8 @@
 .mission-table th { font-size: 12px; }
 .mission-table td:first-child button { text-align: left; overflow-wrap: anywhere; }
 .mission-status { border-radius: 6px; padding: 3px 7px; display: inline-block; background: var(--chat-bg); white-space: nowrap; }
+.mission-number { margin-right: 6px; color: var(--text-light); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mission-dependencies { white-space: nowrap; }
 .mission-archive { margin: 10px 0; padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
 .mission-archive summary { cursor: pointer; font-size: 14px; }
 .mission-archive[open] summary { margin-bottom: 8px; }
