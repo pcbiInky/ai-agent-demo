@@ -117,8 +117,14 @@ class MockEventSource {
   close() { this.closed = true; }
 }
 
+let acknowledgeChat;
 function stubFetch(url) {
   const ok = (payload) => Promise.resolve({ ok: true, json: () => Promise.resolve(payload) });
+  if (url === "/api/chat") {
+    return new Promise((resolve) => {
+      acknowledgeChat = (timestamp) => resolve(ok({ timestamp }));
+    });
+  }
   if (url.includes("/api/history")) {
     if (url.includes("sess-5")) {
       return ok({ sessionId: "sess-5", createdAt: 0, ...sessions["sess-5"] });
@@ -395,6 +401,36 @@ const waitFor = async (fn, n = 80) => {
     assert(!document.getElementById("thinking-YYF-late-old") && !!oldArchived,
       "迟到的 thinking 开始事件复用已有归档，未补建末尾空容器");
     orphanEs.emit("status", { character: "YYF", status: "online", messageId: "new-live" });
+
+    // 浏览器时钟偏快，且 SSE 先于发送确认到达。
+    const browserNow = dom.window.Date.now;
+    dom.window.Date.now = () => 1000;
+    const input = document.getElementById("message-input");
+    input.value = "实时发送的用户消息";
+    const sending = dom.window.sendMessage();
+    const userBubble = topLevel().find((el) => el.querySelector(".bubble")?.textContent.includes("实时发送的用户消息"));
+    orphanEs.emit("thinking", { character: "YYF", messageId: "clock-skew", timestamp: 81 });
+    orphanEs.emit("thinking-content", { character: "YYF", messageId: "clock-skew", timestamp: 82, text: "处理刚收到的消息" });
+    const liveProcess = document.getElementById("thinking-YYF-clock-skew");
+    const userBeforeProcess = () => userBubble && liveProcess && topLevel().indexOf(userBubble) < topLevel().indexOf(liveProcess);
+    assert(userBeforeProcess(), "发送确认前，自己的执行记录仍在用户消息下方");
+    acknowledgeChat(80);
+    await sending;
+    assert(userBeforeProcess() && userBubble.dataset.timestamp === "80", "发送确认后，用户消息位置正确并使用服务端时间");
+    dom.window.Date.now = browserNow;
+
+    const snapshot = sessions["sess-5"];
+    snapshot.messages.push(
+      { id: "clock-skew", role: "user", text: "实时发送的用户消息", timestamp: 80 },
+      { id: "clock-thinking", role: "thinking", character: "YYF", messageId: "clock-skew", text: "处理刚收到的消息", timestamp: 82 },
+    );
+    snapshot.activeThinking = [{ character: "YYF", messageId: "clock-skew", timestamp: 81 }];
+    await dom.window.loadHistory();
+    const restoredUser = topLevel().find((el) => el.querySelector(".bubble")?.textContent === "实时发送的用户消息");
+    const restoredProcess = document.getElementById("thinking-YYF-clock-skew");
+    assert(restoredUser && restoredProcess && topLevel().indexOf(restoredUser) < topLevel().indexOf(restoredProcess),
+      "刷新历史后，用户消息和自己的执行记录保持相同顺序");
+    orphanEs.emit("status", { character: "YYF", status: "online", messageId: "clock-skew" });
 
     // ── 全文无未归档 thinking 残留 ──
     let residue = false;

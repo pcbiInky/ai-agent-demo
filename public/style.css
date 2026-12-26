@@ -1853,6 +1853,79 @@ html, body {
   justify-content: center;
   padding: 8px 14px;
 }
+.new-session-workdir { margin-top: 0; margin-bottom: 4px; }
+
+/* ── 应用内「选择工作目录」面板 ───────────── */
+.modal.workspace-picker-modal { z-index: 70; }
+.workspace-picker-panel {
+  width: min(640px, calc(100vw - 24px));
+  max-height: 84vh;
+  margin-top: 6vh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.workspace-picker-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.workspace-picker-header h3 { margin: 0; }
+.workspace-picker-close {
+  border: none; background: transparent; color: var(--text-light);
+  font-size: 22px; line-height: 1; padding: 2px 6px; border-radius: 6px; cursor: pointer;
+}
+.workspace-picker-close:hover { background: #ececf3; color: var(--text); }
+.workspace-roots-row { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.workspace-section-label { font-size: 12px; color: var(--text-light); }
+.workspace-roots { display: flex; flex-wrap: wrap; gap: 6px; }
+.workspace-root-btn {
+  border: 1px solid var(--border); background: #f7f5fb; color: var(--text);
+  border-radius: 999px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+  max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.workspace-root-btn:hover { border-color: var(--defualt-button); color: var(--defualt-button); }
+.workspace-root-btn.active { border-color: var(--defualt-button); background: var(--defualt-button); color: white; }
+.workspace-nav-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.workspace-parent-btn { flex: 0 0 auto; padding: 6px 10px; }
+.workspace-parent-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.workspace-breadcrumbs {
+  display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1 1 auto;
+  overflow-x: auto; white-space: nowrap; padding: 4px 2px; scrollbar-width: thin;
+}
+.workspace-crumb {
+  border: none; background: transparent; color: var(--defualt-button); font-size: 12px;
+  padding: 2px 4px; border-radius: 4px; cursor: pointer; max-width: 180px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 0 auto;
+}
+.workspace-crumb:hover { background: #ececf3; }
+.workspace-crumb.current { color: var(--text); font-weight: 600; cursor: default; }
+.workspace-crumb-sep { color: var(--text-light); font-size: 12px; flex: 0 0 auto; }
+.workspace-current-path {
+  font-size: 12px; color: var(--text-light); white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; padding: 6px 8px; background: #f7f5fb; border-radius: 8px;
+}
+.workspace-dir-list {
+  flex: 1 1 auto; min-height: 140px; max-height: 42vh; overflow-y: auto;
+  border: 1px solid var(--border); border-radius: 10px; padding: 6px; background: white;
+}
+.workspace-dir-item {
+  width: 100%; display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+  border: none; background: transparent; color: var(--text); font-size: 13px;
+  border-radius: 8px; cursor: pointer; text-align: left; min-width: 0;
+}
+.workspace-dir-item:hover, .workspace-dir-item:focus-visible { background: #f0eef6; }
+.workspace-folder-icon { color: #f0b429; display: inline-flex; flex: 0 0 auto; }
+.workspace-dir-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.workspace-state {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 8px; min-height: 120px; padding: 12px; text-align: center;
+  color: var(--text-light); font-size: 13px;
+}
+.workspace-error-text { color: var(--error-text); }
+.workspace-retry-btn { padding: 6px 12px; }
+.workspace-picker-panel :focus-visible { outline: 2px solid var(--defualt-button); outline-offset: 1px; }
+.workspace-picker-panel:focus { outline: none; }
+@media (max-width: 560px) {
+  .workspace-picker-panel { margin-top: 4vh; max-height: 90vh; padding: 14px; }
+  .workspace-dir-list { max-height: 38vh; }
+}
 
 /* ── 晔晔 (dsh) 角色配色 ─────────────────────
    dsh 接入后曾回落到 .faker，与 Faker 撞色；

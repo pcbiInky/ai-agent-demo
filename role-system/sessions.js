@@ -25,11 +25,12 @@ function normalizeSession(sessionId, raw) {
     ? session.titleCustomized
     : normalizedTitle !== DEFAULT_TITLE;
 
+  const rawWorkingDirectory = typeof session.workingDirectory === "string" ? session.workingDirectory : "";
   return {
     sessionId,
     title: normalizedTitle,
     titleCustomized,
-    workingDirectory: typeof session.workingDirectory === "string" ? session.workingDirectory.trim() : "",
+    workingDirectory: rawWorkingDirectory.trim() ? rawWorkingDirectory : "",
     members: session.members || {},
     updatedAt: session.updatedAt || Date.now(),
   };
@@ -116,7 +117,7 @@ function writeSession(data) {
   return normalized;
 }
 
-function getOrCreateSession(sessionId, defaultMemberIds = []) {
+function getOrCreateSession(sessionId, defaultMemberIds = [], initialMeta = {}) {
   let session = readSession(sessionId);
   if (!session) {
     session = normalizeSession(sessionId, {
@@ -126,6 +127,9 @@ function getOrCreateSession(sessionId, defaultMemberIds = []) {
     });
     for (const roleId of defaultMemberIds) {
       session.members[roleId] = { providerSessionId: null };
+    }
+    if (typeof initialMeta.workingDirectory === "string") {
+      session.workingDirectory = initialMeta.workingDirectory;
     }
     return writeSession(session);
   }
@@ -175,7 +179,7 @@ function updateSessionMeta(sessionId, updates = {}) {
     session.titleCustomized = Boolean(title);
   }
   if (typeof updates.workingDirectory === "string") {
-    session.workingDirectory = updates.workingDirectory.trim();
+    session.workingDirectory = updates.workingDirectory;
   }
   return writeSession(session);
 }

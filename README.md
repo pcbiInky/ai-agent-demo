@@ -24,6 +24,23 @@ npm.cmd start
 - Office MCP 需要 Python 3。在 PowerShell 中执行 `python -m pip install -r python/requirements.txt`。使用虚拟环境或单独的 Python 安装时，可将 `$env:OFFICE_PYTHON` 设为相应 `python.exe` 的完整路径，并使用同一个解释器安装依赖。
 - 在 Windows 上安装并登录所选角色使用的 CLI，确保其可执行文件或 npm 启动脚本在 `PATH` 中。
 
+## 选择工作目录
+
+「对话设置」和「新建会话」的工作目录输入框旁有「浏览」按钮，通过只读接口 `GET /api/workspace/directories` 列出运行 `ai-agent-demo` 的机器上的文件夹（Linux 无桌面环境也可用，手机或其他电脑打开网页看到的是同一台服务端的目录）。该接口与其他 `/api/*` 一样受访问门禁保护，只能返回目录导航信息。
+
+默认只允许浏览服务的启动工作目录；可用 `WORKSPACE_BROWSER_ROOTS` 配置可浏览的根目录列表，多个根目录按系统路径分隔符拼接（Linux/macOS 用 `:`，Windows 用 `;`）。请求路径及其符号链接真实路径都必须落在某个根目录内，根目录之外的路径和链接会被拒绝。
+
+```bash
+# Linux / macOS：配置多个根目录
+WORKSPACE_BROWSER_ROOTS=/home/me/projects:/home/me/work node server.js
+```
+
+```powershell
+# Windows PowerShell：配置多个根目录
+$env:WORKSPACE_BROWSER_ROOTS = 'C:\projects;D:\work'
+npm.cmd start
+```
+
 ## Qwen Code
 
 安装并配置 Qwen Code。Windows PowerShell 可用 `npm.cmd install -g @qwen-code/qwen-code`，安装后运行 `qwen.cmd` 完成登录或模型配置。服务启动后，在新增或编辑角色时选择 `qwen`。角色的 Model 字段可选，留空时使用 Qwen Code 自己的模型配置。

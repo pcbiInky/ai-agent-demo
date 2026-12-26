@@ -56,11 +56,15 @@ function getRaw(path, headers = {}, ms = 400) {
     setActiveThinking("sse-seq-test", "YYF", "m1");
     const hist1 = await getJSON("/api/history?sessionId=sse-seq-test");
     assert(hist1.lastSeq === 1, "产生事件后快照 lastSeq=1");
-    assert(hist1.activeThinking.some((t) => t.character === "YYF" && t.messageId === "m1"), "快照 activeThinking 含执行中 invoke");
+    const active = hist1.activeThinking.find((t) => t.character === "YYF" && t.messageId === "m1");
+    assert(!!active, "快照 activeThinking 含执行中 invoke");
 
     // 显式 afterSeq=0 补发全部
     let raw = await getRaw("/api/events?sessionId=sse-seq-test&afterSeq=0");
     assert(raw.includes("id: 1") && raw.includes("event: thinking"), "显式 afterSeq=0 补发 seq=1");
+    const thinkingEvent = JSON.parse(raw.match(/^data: (.+)$/m)?.[1] || "{}");
+    assert(Number.isFinite(active?.timestamp) && active.timestamp === thinkingEvent.timestamp,
+      "实时 Thinking 事件与快照使用相同的服务端开始时间");
 
     // 未提供 cursor 不补发
     raw = await getRaw("/api/events?sessionId=sse-seq-test");

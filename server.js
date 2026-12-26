@@ -19,9 +19,18 @@ const {
 } = require("./skill-loader");
 const { resolveRequestSkills } = require("./skill-router");
 const { createAccessGate, resolveAccessToken, resolveInternalHost } = require("./lib/access-gate");
+const {
+  resolveWorkspaceRoots,
+  createWorkspaceDirectoriesHandler,
+} = require("./lib/workspace-browser");
 const deepseekWebSearch = require("./lib/deepseek-web-search");
 
 const app = express();
+// 工作目录浏览器的可浏览根目录：按服务启动工作目录固定，或由 WORKSPACE_BROWSER_ROOTS 配置
+const WORKSPACE_BROWSER_ROOTS = resolveWorkspaceRoots({
+  envRoots: process.env.WORKSPACE_BROWSER_ROOTS,
+  cwd: process.cwd(),
+});
 const PORT = process.env.PORT ?? 3000;
 // 默认只监听回环；显式设置非回环 HOST 即对外暴露，此时 /api/sessions、/api/history、
 // /api/events 与 chat-logs 中的完整文件快照都会对同网段可见，因此统一由 ACCESS_TOKEN
@@ -86,15 +95,26 @@ function normalizeWorkingDirectory(input) {
   if (typeof input !== "string") return "";
   const trimmed = input.trim();
   if (!trimmed) return "";
-  const resolved = path.resolve(trimmed);
-  let stat;
-  try {
-    stat = fs.statSync(resolved);
-  } catch {
-    throw new Error("工作目录不存在");
+  // 先按原值解析，保留合法的首尾空格目录名；原值不可用时再回落到去空白后的手输路径
+  const candidates = [input];
+  if (input !== trimmed) candidates.push(trimmed);
+  let firstError = null;
+  for (const candidate of candidates) {
+    const resolved = path.resolve(candidate);
+    let stat;
+    try {
+      stat = fs.statSync(resolved);
+    } catch {
+      if (!firstError) firstError = new Error("工作目录不存在");
+      continue;
+    }
+    if (!stat.isDirectory()) {
+      if (!firstError) firstError = new Error("工作目录必须是目录");
+      continue;
+    }
+    return resolved;
   }
-  if (!stat.isDirectory()) throw new Error("工作目录必须是目录");
-  return resolved;
+  throw firstError || new Error("工作目录不存在");
 }
 
 function getRoleConfig(characterName) {
@@ -180,7 +200,7 @@ function getResolvedPermission(requestId) {
   }
   return rec;
 }
-// browserSessionId:character -> messageId（当前正在思考的消息 ID，用于关联权限卡片）
+// browserSessionId:character -> { messageId, timestamp }（关联权限卡片并恢复执行位置）
 const activeThinking = new Map();
 // sessionId:thinkingRecordId -> 累积中的 thinking 日志；SSE 即时推送，磁盘按窗口节流写入
 const pendingThinkingLogs = new Map();
@@ -262,17 +282,18 @@ function getActiveThinkingKey(sessionId, character) {
 
 function setActiveThinking(sessionId, character, messageId, threadId = null) {
   if (!messageId) return;
+  const active = { messageId, timestamp: Date.now() };
+  activeThinking.set(getActiveThinkingKey(sessionId, character), active);
   emitSSE(sessionId, "thinking", {
     character,
-    messageId,
+    ...active,
     ...(threadId && { threadId }),
   });
-  activeThinking.set(getActiveThinkingKey(sessionId, character), messageId);
 }
 
 function clearActiveThinking(sessionId, character, messageId = null) {
   const key = getActiveThinkingKey(sessionId, character);
-  if (messageId && activeThinking.get(key) !== messageId) return;
+  if (messageId && activeThinking.get(key)?.messageId !== messageId) return;
   activeThinking.delete(key);
 }
 
@@ -476,6 +497,9 @@ for (const [name, segments] of Object.entries(markdownAssets)) {
 // 路由注册在门禁之后，不公开整个 node_modules
 app.use("/vendor/mermaid", express.static(path.join(__dirname, "node_modules", "mermaid", "dist")));
 
+// ── API: 工作目录浏览（只读，注册在访问门禁之后）──────────
+app.get("/api/workspace/directories", createWorkspaceDirectoriesHandler({ roots: WORKSPACE_BROWSER_ROOTS }));
+
 // ── API: 角色列表（兼容旧前端 + 新前端）─────────────────
 app.get("/api/characters", (_req, res) => {
   const roles = roleStore.listRoles({ includeArchived: true });
@@ -585,51 +609,25 @@ app.patch("/api/sessions/:sessionId", (req, res) => {
   }
 });
 
-app.post("/api/system/select-directory", (req, res) => {
-  const { execFileSync } = require("child_process");
-  try {
-    let selected;
-    if (process.platform === "darwin") {
-      selected = execFileSync("osascript", [
-        "-e",
-        'POSIX path of (choose folder with prompt "选择工作目录")',
-      ], { encoding: "utf-8" }).trim();
-    } else if (process.platform === "win32") {
-      selected = execFileSync(
-        "powershell",
-        [
-          "-NoProfile",
-          "-Command",
-          `Add-Type -AssemblyName System.Windows.Forms; $dialog = New-Object System.Windows.Forms.FolderBrowserDialog; $dialog.Description = '选择工作目录'; if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $dialog.SelectedPath }`,
-        ],
-        { encoding: "utf-8", windowsHide: true }
-      ).trim();
-      // Windows 用户取消时，ShowDialog() 返回 DialogResult.Cancel，脚本无输出
-      if (!selected) {
-        return res.status(400).json({ error: "用户取消了目录选择" });
-      }
-    } else {
-      return res.status(501).json({ error: "当前系统不支持原生目录选择，请手动输入路径" });
-    }
-    const workingDirectory = normalizeWorkingDirectory(selected);
-    res.json({ workingDirectory });
-  } catch (err) {
-    const message = String(err.message || "");
-    if (message.includes("User canceled") || message.includes("(-128)") || message.includes("Canceled")) {
-      return res.status(400).json({ error: "用户取消了目录选择" });
-    }
-    res.status(500).json({ error: "打开系统目录选择失败" });
-  }
-});
-
-// ── API: 创建会话（带成员选择）───────────────────────────
+// ── API: 创建会话（带成员选择与可选工作目录）─────────────
 app.post("/api/sessions", (req, res) => {
   const { sessionId, memberIds } = req.body;
   if (!sessionId) return res.status(400).json({ error: "sessionId 不能为空" });
 
+  // 先校验工作目录再写会话，避免创建成功但工作目录非法的半成品会话
+  let workingDirectory;
+  if (typeof req.body.workingDirectory === "string") {
+    try {
+      workingDirectory = normalizeWorkingDirectory(req.body.workingDirectory);
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+  }
+
   // 默认加入所有未归档角色
   const defaultIds = memberIds || roleStore.listRoles().map(r => r.id);
-  sessionStore.getOrCreateSession(sessionId, defaultIds);
+  // 保留 get-or-create 语义：工作目录只在首次创建会话时写入，重复请求不覆盖已有会话
+  sessionStore.getOrCreateSession(sessionId, defaultIds, { workingDirectory });
   res.json({ ok: true, sessionId });
 });
 
@@ -764,7 +762,7 @@ app.post("/api/permission-request", (req, res) => {
   const requestId = toolUseId; // 使用 tool_use_id 作为唯一标识
 
   // 查找当前角色正在思考的 messageId，用于前端精确定位 thinking 容器
-  const thinkingMessageId = activeThinking.get(getActiveThinkingKey(browserSessionId, character)) || null;
+  const thinkingMessageId = activeThinking.get(getActiveThinkingKey(browserSessionId, character))?.messageId ?? null;
 
   console.log(`[权限请求] ${character || "unknown"} → ${toolName} (${requestId}) messageId=${thinkingMessageId}`);
 
@@ -908,7 +906,7 @@ app.post("/api/permission-response", (req, res) => {
 
   // 如果批准，存储审批记录（供 /api/mcp-send-message、/api/web-search 等后续调用校验身份）
   if (behavior === "allow" && pending.toolName) {
-    const thinkingMsgId = activeThinking.get(getActiveThinkingKey(pending.browserSessionId, pending.character)) || null;
+    const thinkingMsgId = activeThinking.get(getActiveThinkingKey(pending.browserSessionId, pending.character))?.messageId ?? null;
     storeApproval(requestId, pending.browserSessionId, pending.character, pending.toolName, thinkingMsgId, pending.input);
     registerToolResultCorrelation(requestId, {
       browserSessionId: pending.browserSessionId,
@@ -1092,9 +1090,9 @@ app.get("/api/history", (req, res) => {
 function listActiveThinking(sessionId) {
   const prefix = `${sessionId}:`;
   const thinking = [];
-  for (const [key, messageId] of activeThinking) {
+  for (const [key, active] of activeThinking) {
     if (!key.startsWith(prefix)) continue;
-    thinking.push({ character: key.slice(prefix.length), messageId });
+    thinking.push({ character: key.slice(prefix.length), ...active });
   }
   return thinking;
 }
@@ -2181,6 +2179,7 @@ module.exports = {
   accessConfig: access,
   __test: {
     roleStore,
+    workspaceBrowserRoots: WORKSPACE_BROWSER_ROOTS,
     getRoleConfig,
     parseMentions,
     buildContextPrompt,

@@ -44,6 +44,27 @@ const SESSION_READ_COUNTS_KEY = "sessionReadCountsV1";
 const SESSION_LIST_REFRESH_MS = 3000;
 const BOTTOM_THRESHOLD_PX = 40;
 
+// 局域网 HTTP 页面可能不是安全上下文，crypto.randomUUID 不可用；提供等价 UUID 兜底
+function generateId() {
+  const c = typeof crypto !== "undefined" ? crypto : null;
+  if (c && typeof c.randomUUID === "function") {
+    try { return c.randomUUID(); } catch { /* 继续走兜底 */ }
+  }
+  if (c && typeof c.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    c.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (ch) => {
+    const r = (Math.random() * 16) | 0;
+    const v = ch === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
 // ── DOM 元素 ──────────────────────────────────────────────
 const $ = (sel) => document.querySelector(sel);
 const $messages = $("#messages");
@@ -98,7 +119,7 @@ async function init() {
   // Session
   state.sessionId = sessionStorage.getItem("sessionId");
   if (!state.sessionId) {
-    state.sessionId = crypto.randomUUID();
+    state.sessionId = generateId();
     sessionStorage.setItem("sessionId", state.sessionId);
   }
   $sessionDisplay.textContent = state.sessionId.slice(0, 8) + "...";
@@ -283,23 +304,291 @@ function renderSkillList() {
   }).join("");
 }
 
-/**
- * 调用原生API选择目录（Windows/macOS原生目录选择器）
- */
-async function chooseSystemDirectory($input, $error) {
-  try {
-    const res = await fetch("/api/system/select-directory", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sessionId: state.sessionId }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "选择目录失败");
-    $input.value = data.workingDirectory || "";
-    if ($error) $error.textContent = "";
-  } catch (err) {
-    if ($error) $error.textContent = err.message;
+// ── 应用内「选择工作目录」面板 ─────────────────────────────
+let activeWorkspacePickerClose = null;
+const WORKSPACE_FOLDER_ICON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1.75 3h4.59l1.2 1.5h6.71c.41 0 .75.34.75.75v6.5c0 .41-.34.75-.75.75H1.75a.75.75 0 0 1-.75-.75v-8c0-.41.34-.75.75-.75z"/></svg>';
+
+function workspacePathSeparator(p) {
+  const value = String(p || "");
+  return /^[a-z]:[\\/]/i.test(value) || value.startsWith("\\\\") ? "\\" : "/";
+}
+
+function buildWorkspaceBreadcrumbs(rootPath, currentPath) {
+  if (!rootPath || !currentPath) return [];
+  const sep = workspacePathSeparator(rootPath);
+  const crumbs = [{ name: rootPath, path: rootPath, title: rootPath }];
+  if (currentPath === rootPath) return crumbs;
+  let rest = currentPath;
+  if (currentPath.startsWith(rootPath)) rest = currentPath.slice(rootPath.length);
+  const parts = rest.split(sep).filter(Boolean);
+  let acc = rootPath.endsWith(sep) ? rootPath : rootPath + sep;
+  for (const part of parts) {
+    acc += part;
+    crumbs.push({ name: part, path: acc, title: acc });
+    acc += sep;
   }
+  return crumbs;
+}
+
+/**
+ * 打开应用内工作目录选择器。确认后只回填输入框，由外层「保存」或「创建」提交。
+ * 输入的路径不可浏览或为空时从默认根开始，同时保留输入框原值。
+ */
+function openWorkspaceDirectoryPicker($input, $error, returnFocusEl = null) {
+  if (activeWorkspacePickerClose) activeWorkspacePickerClose();
+  const opener = returnFocusEl || document.activeElement;
+  const picker = document.createElement("div");
+  picker.className = "modal workspace-picker-modal";
+  picker.id = "workspace-picker-modal";
+  picker.innerHTML = `
+    <div class="modal-backdrop" data-picker-close="1"></div>
+    <div class="modal-panel workspace-picker-panel" role="dialog" aria-modal="true" aria-label="选择工作目录" tabindex="-1">
+      <div class="workspace-picker-header">
+        <h3>选择工作目录</h3>
+        <button type="button" class="workspace-picker-close" data-picker-close="1" aria-label="关闭">&times;</button>
+      </div>
+      <div class="workspace-roots-row">
+        <span class="workspace-section-label">可浏览根目录</span>
+        <div id="workspace-roots" class="workspace-roots"></div>
+      </div>
+      <div class="workspace-nav-row">
+        <button type="button" id="workspace-parent-btn" class="btn-secondary workspace-parent-btn" disabled>上一级</button>
+        <nav id="workspace-breadcrumbs" class="workspace-breadcrumbs" aria-label="当前路径"></nav>
+      </div>
+      <div id="workspace-current-path" class="workspace-current-path"></div>
+      <div id="workspace-dir-list" class="workspace-dir-list" role="group" aria-label="文件夹列表"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary" id="workspace-cancel-btn">取消</button>
+        <button type="button" class="btn-primary" id="workspace-select-btn" disabled>使用此文件夹</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(picker);
+
+  const $panel = picker.querySelector(".workspace-picker-panel");
+  const $roots = picker.querySelector("#workspace-roots");
+  const $parentBtn = picker.querySelector("#workspace-parent-btn");
+  const $breadcrumbs = picker.querySelector("#workspace-breadcrumbs");
+  const $currentPath = picker.querySelector("#workspace-current-path");
+  const $list = picker.querySelector("#workspace-dir-list");
+  const $selectBtn = picker.querySelector("#workspace-select-btn");
+
+  let closed = false;
+  let requestSeq = 0;
+  let currentData = null;
+
+  const onKeydown = (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+      return;
+    }
+    if (e.key !== "Tab") return;
+    const focusables = [...picker.querySelectorAll("button:not([disabled])")];
+    if (focusables.length === 0) {
+      e.preventDefault();
+      $panel.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (active === $panel) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+      return;
+    }
+    if (e.shiftKey) {
+      if (active === first || !picker.contains(active)) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !picker.contains(active)) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    requestSeq += 1;
+    document.removeEventListener("keydown", onKeydown, true);
+    picker.remove();
+    if (activeWorkspacePickerClose === close) activeWorkspacePickerClose = null;
+    if (opener && typeof opener.focus === "function") {
+      try { opener.focus(); } catch { /* 忽略已移除元素的聚焦失败 */ }
+    }
+  }
+  activeWorkspacePickerClose = close;
+
+  function keepFocusInPicker() {
+    if (!picker.contains(document.activeElement)) {
+      try { $panel.focus(); } catch { /* ignore */ }
+    }
+  }
+
+  function renderRoots(data) {
+    $roots.innerHTML = "";
+    for (const root of data.roots || []) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "workspace-root-btn";
+      btn.textContent = root.name || root.path;
+      btn.title = root.path;
+      if (root.path === data.root) btn.classList.add("active");
+      btn.addEventListener("click", () => navigate(root.path));
+      $roots.appendChild(btn);
+    }
+  }
+
+  function renderBreadcrumbs(data) {
+    const crumbs = Array.isArray(data.breadcrumbs)
+      ? data.breadcrumbs
+      : buildWorkspaceBreadcrumbs(data.root, data.current);
+    const sep = workspacePathSeparator(data.root);
+    $breadcrumbs.innerHTML = "";
+    crumbs.forEach((crumb, index) => {
+      if (index > 0) {
+        const sepEl = document.createElement("span");
+        sepEl.className = "workspace-crumb-sep";
+        sepEl.textContent = sep;
+        sepEl.setAttribute("aria-hidden", "true");
+        $breadcrumbs.appendChild(sepEl);
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "workspace-crumb";
+      btn.textContent = crumb.name;
+      btn.title = crumb.path || crumb.title || crumb.name;
+      if (crumb.path === data.current) btn.classList.add("current");
+      btn.addEventListener("click", () => {
+        if (crumb.path === data.current) return;
+        navigate(crumb.path);
+      });
+      $breadcrumbs.appendChild(btn);
+    });
+  }
+
+  function renderDirectory(data) {
+    currentData = data;
+    $selectBtn.disabled = false;
+    $parentBtn.disabled = !data.parent;
+    $currentPath.textContent = `当前路径：${data.current}`;
+    $currentPath.title = data.current;
+    $list.setAttribute("aria-busy", "false");
+    renderRoots(data);
+    renderBreadcrumbs(data);
+    $list.innerHTML = "";
+    const dirs = data.directories || [];
+    if (dirs.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "workspace-state workspace-empty";
+      empty.textContent = "当前目录为空，可直接选择此文件夹";
+      $list.appendChild(empty);
+      keepFocusInPicker();
+      return;
+    }
+    for (const dir of dirs) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "workspace-dir-item";
+      btn.title = dir.path;
+      btn.innerHTML = `<span class="workspace-folder-icon">${WORKSPACE_FOLDER_ICON}</span><span class="workspace-dir-name"></span>`;
+      btn.querySelector(".workspace-dir-name").textContent = dir.name;
+      btn.addEventListener("click", () => navigate(dir.path));
+      $list.appendChild(btn);
+    }
+    keepFocusInPicker();
+  }
+
+  function renderError(message, attemptedPath) {
+    $selectBtn.disabled = true;
+    $parentBtn.disabled = !currentData?.parent;
+    $list.setAttribute("aria-busy", "false");
+    $list.innerHTML = "";
+    const box = document.createElement("div");
+    box.className = "workspace-state workspace-error";
+    const text = document.createElement("div");
+    text.className = "workspace-error-text";
+    text.textContent = message || "读取目录失败";
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "btn-secondary workspace-retry-btn";
+    retry.textContent = "重试";
+    retry.addEventListener("click", () => navigate(attemptedPath));
+    box.append(text, retry);
+    $list.appendChild(box);
+    keepFocusInPicker();
+  }
+
+  async function fetchDirectory(pathValue) {
+    const seq = ++requestSeq;
+    $selectBtn.disabled = true;
+    $parentBtn.disabled = true;
+    $list.setAttribute("aria-busy", "true");
+    $list.innerHTML = '<div class="workspace-state workspace-loading">正在加载目录…</div>';
+    const url = pathValue
+      ? `/api/workspace/directories?path=${encodeURIComponent(pathValue)}`
+      : "/api/workspace/directories";
+    try {
+      const res = await fetch(url);
+      const data = await res.json().catch(() => ({}));
+      if (closed || seq !== requestSeq) return { stale: true };
+      if (!res.ok) return { ok: false, error: data.error || "读取目录失败" };
+      return { ok: true, data };
+    } catch {
+      if (closed || seq !== requestSeq) return { stale: true };
+      return { ok: false, error: "网络错误，读取目录失败" };
+    }
+  }
+
+  async function navigate(pathValue) {
+    const attempted = pathValue || "";
+    const result = await fetchDirectory(attempted);
+    if (result.stale) return;
+    if (result.ok) renderDirectory(result.data);
+    else renderError(result.error, attempted);
+  }
+
+  async function init() {
+    const initialValue = $input?.value || "";
+    const candidates = [];
+    if (initialValue) candidates.push(initialValue);
+    const trimmedValue = initialValue.trim();
+    if (trimmedValue && trimmedValue !== initialValue) candidates.push(trimmedValue);
+    for (const candidate of candidates) {
+      const first = await fetchDirectory(candidate);
+      if (first.stale) return;
+      if (first.ok) {
+        renderDirectory(first.data);
+        return;
+      }
+      // 输入框中的路径不可浏览：继续尝试去空白值或回落到默认根，输入框原值保持不变
+    }
+    const fallback = await fetchDirectory("");
+    if (fallback.stale) return;
+    if (fallback.ok) renderDirectory(fallback.data);
+    else renderError(fallback.error, "");
+  }
+
+  picker.querySelectorAll("[data-picker-close]").forEach((el) => {
+    el.addEventListener("click", close);
+  });
+  picker.querySelector("#workspace-cancel-btn").addEventListener("click", close);
+  $parentBtn.addEventListener("click", () => {
+    if (currentData?.parent) navigate(currentData.parent);
+  });
+  $selectBtn.addEventListener("click", () => {
+    if (!currentData || $selectBtn.disabled) return;
+    $input.value = currentData.current;
+    if ($error) $error.textContent = "";
+    close();
+  });
+  document.addEventListener("keydown", onKeydown, true);
+  try { $panel.focus(); } catch { /* ignore */ }
+  init();
 }
 
 function showSessionMetaModal() {
@@ -316,8 +605,8 @@ function showSessionMetaModal() {
         <input id="session-title-input" class="session-meta-input" value="${escapeAttribute(state.sessionMeta?.titleCustomized ? state.sessionMeta.title : "")}" placeholder="留空则显示第一条聊天记录">
         <label class="session-meta-label">工作目录</label>
         <div class="session-meta-row">
-          <input id="session-workdir-input" class="session-meta-input" value="${escapeHtml(state.sessionMeta?.workingDirectory || "")}" placeholder="/absolute/path">
-          <button id="session-workdir-pick" class="btn-secondary" type="button">选择</button>
+          <input id="session-workdir-input" class="session-meta-input" value="${escapeAttribute(state.sessionMeta?.workingDirectory || "")}" placeholder="/absolute/path">
+          <button id="session-workdir-pick" class="btn-secondary" type="button">浏览</button>
         </div>
         <div id="session-meta-error" class="settings-error"></div>
       </div>
@@ -336,7 +625,8 @@ function showSessionMetaModal() {
 
   modal.querySelector("[data-close]").addEventListener("click", close);
   modal.querySelector("#session-meta-cancel").addEventListener("click", close);
-  modal.querySelector("#session-workdir-pick").addEventListener("click", () => chooseSystemDirectory($workdirInput, $error));
+  const $workdirPick = modal.querySelector("#session-workdir-pick");
+  $workdirPick.addEventListener("click", () => openWorkspaceDirectoryPicker($workdirInput, $error, $workdirPick));
   modal.querySelector("#session-meta-save").addEventListener("click", async () => {
     $error.textContent = "";
     try {
@@ -345,7 +635,7 @@ function showSessionMetaModal() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           title: ($titleInput.value || "").trim(),
-          workingDirectory: ($workdirInput.value || "").trim(),
+          workingDirectory: $workdirInput.value || "",
         }),
       });
       const data = await res.json();
@@ -630,7 +920,8 @@ function appendUserMessage(text, timestamp) {
   const time = formatTimeShort(timestamp || Date.now());
   const div = document.createElement("div");
   div.className = "message user";
-  div.dataset.timestamp = timestamp ?? Date.now();
+  // 确认前只用浏览器时间显示时刻，排序等服务端时间。
+  if (timestamp != null) div.dataset.timestamp = timestamp;
   div.innerHTML = `
     <div class="avatar user-avatar">铲</div>
     <div class="bubble-wrapper">
@@ -657,7 +948,7 @@ function appendAssistantMessage(character, text, replyId, threadId, aiMentions, 
   const cli = state.characters[character]?.cli || "";
   const model = state.characters[character]?.model;
   const modelLabel = model ? `${cli} · ${model}` : cli;
-  const msgId = replyId || crypto.randomUUID();
+  const msgId = replyId || generateId();
 
   const div = document.createElement("div");
   div.className = `message assistant ${charClass}`;
@@ -721,7 +1012,7 @@ function appendThreadReply(data) {
   const cli = state.characters[character]?.cli || "";
   const model = state.characters[character]?.model;
   const modelLabel = model ? `${cli} · ${model}` : cli;
-  const msgId = replyId || crypto.randomUUID();
+  const msgId = replyId || generateId();
 
   // 更新 thread 数据（避免 loadHistory 时重复 push）
   // 空文本记录不算有效回复，与历史重建保持同一口径
@@ -2748,7 +3039,8 @@ const GROUP_LIST_MORE_KEY = "__group_list_more__";
 function buildSessionGroups(sessions) {
   const groups = new Map();
   for (const s of sessions) {
-    const trimmed = (s.workingDirectory || "").trim();
+    const rawPath = s.workingDirectory || "";
+    const trimmed = rawPath.trim() ? rawPath : "";
     const windowsPath = /^[a-z]:[\\/]|^\\\\/i.test(trimmed);
     const normalized = windowsPath ? trimmed.replace(/\\/g, "/") : trimmed;
     const dir = /^[a-z]:\/+$/i.test(normalized)
@@ -3056,7 +3348,14 @@ function showNewSessionModal(workingDirectory = "") {
     <div class="modal-backdrop" data-close="1"></div>
     <div class="modal-panel">
       <h3>新建会话</h3>
-      <p class="modal-desc">选择要加入的角色（可在会话中随时邀请/移除）${workingDirectory ? `<br>工作目录：${escapeHtml(workingDirectory)}` : ""}</p>
+      <p class="modal-desc">选择要加入的角色（可在会话中随时邀请/移除）</p>
+      <div class="session-meta-fields new-session-workdir">
+        <label class="session-meta-label" for="new-session-workdir-input">工作目录</label>
+        <div class="session-meta-row">
+          <input id="new-session-workdir-input" class="session-meta-input" value="${escapeAttribute(workingDirectory || "")}" placeholder="/absolute/path">
+          <button id="new-session-workdir-browse" class="btn-secondary" type="button">浏览</button>
+        </div>
+      </div>
       <div id="new-session-roles">
         ${roles.map(([name, cfg]) => `
           <label class="role-checkbox">
@@ -3075,8 +3374,11 @@ function showNewSessionModal(workingDirectory = "") {
   `;
   document.body.appendChild(modal);
 
+  const $workdirInput = modal.querySelector("#new-session-workdir-input");
   modal.querySelector("[data-close]").addEventListener("click", () => modal.remove());
   modal.querySelector("#new-session-cancel").addEventListener("click", () => modal.remove());
+  const $workdirBrowse = modal.querySelector("#new-session-workdir-browse");
+  $workdirBrowse.addEventListener("click", () => openWorkspaceDirectoryPicker($workdirInput, null, $workdirBrowse));
   const errEl = modal.querySelector("#new-session-error");
   const createBtn = modal.querySelector("#new-session-create");
   const showErr = (msg) => {
@@ -3086,7 +3388,8 @@ function showNewSessionModal(workingDirectory = "") {
   createBtn.addEventListener("click", async () => {
     const checked = modal.querySelectorAll('input[type="checkbox"]:checked');
     const memberIds = [...checked].map(cb => cb.value);
-    const sessionId = crypto.randomUUID();
+    const workdir = $workdirInput.value || "";
+    const sessionId = generateId();
 
     createBtn.disabled = true;
     errEl.classList.add("hidden");
@@ -3094,24 +3397,12 @@ function showNewSessionModal(workingDirectory = "") {
       const createRes = await fetch("/api/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId, memberIds }),
+        body: JSON.stringify({ sessionId, memberIds, workingDirectory: workdir }),
       });
       if (!createRes.ok) {
         const err = await createRes.json().catch(() => ({}));
         showErr(err.error || "新建会话失败");
         return;
-      }
-      if (workingDirectory) {
-        const patchRes = await fetch(`/api/sessions/${sessionId}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ workingDirectory }),
-        });
-        if (!patchRes.ok) {
-          const err = await patchRes.json().catch(() => ({}));
-          showErr(err.error || "设置工作目录失败");
-          return;
-        }
       }
     } catch {
       showErr("网络错误，新建会话失败");
