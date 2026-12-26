@@ -59,6 +59,9 @@
 .mission-actions textarea { flex: 1 1 15rem; }
 .mission-form { display: grid; gap: 12px; max-width: 680px; }
 .mission-field { display: grid; gap: 5px; font-size: 14px; }
+.mission-dependency-options { display: grid; gap: 6px; }
+.mission-dependency-option { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.mission-dependency-option input { width: auto; }
 .mission-dialog input, .mission-dialog textarea, .mission-dialog select {
   padding: 7px 10px;
   border: 1px solid var(--border);
