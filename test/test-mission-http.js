@@ -108,8 +108,18 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   });
   const baseDomFetch = dom.window.fetch;
   const heldDraftRequests = new Map();
+  const failedDraftDeletes = new Set();
   dom.window.fetch = (url, options) => {
     const pathname = new URL(String(url), base).pathname;
+    if (String(options?.method || "GET").toUpperCase() === "DELETE" && failedDraftDeletes.has(pathname)) {
+      failedDraftDeletes.delete(pathname);
+      return Promise.resolve({
+        ok: false, status: 500,
+        headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "application/json" : null) },
+        json: async () => ({ error: "delete failed" }),
+        text: async () => JSON.stringify({ error: "delete failed" }),
+      });
+    }
     const held = heldDraftRequests.get(pathname);
     if (held && held.pending) {
       held.pending = false;
@@ -145,11 +155,14 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
     assert.fail(message);
   }
   const field = (name) => document.querySelector(`#mission-body [name="${name}"]`);
+  const draftRow = (title) => [...document.querySelectorAll("#mission-body .mission-draft-item")]
+    .find((item) => item.querySelector(".mission-draft-title")?.textContent === title);
   document.querySelector("#mission-table-open").click();
   await buttonWith("发布 Mission");
-  (await buttonWith("草稿")).click();
-  await until(() => document.querySelector("#mission-body").textContent.includes("暂无草稿"), "empty draft list");
-  (await buttonWith("返回 Mission Table")).click();
+  (await buttonWith("发布 Mission")).click();
+  assert.ok(document.querySelector("#mission-body").textContent.includes("草稿加载中"));
+  await until(() => document.querySelector("#mission-body").textContent.includes("暂无草稿"), "empty draft sidebar");
+  (await buttonWith("返回")).click();
   await buttonWith("发布 Mission");
 
   const firstDraft = await json("/api/missions/drafts", "POST", {
@@ -185,6 +198,7 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
 
   (await buttonWith("发布 Mission")).click();
   await until(() => field("title"), "blank publish form");
+  await until(() => draftRow("First draft"), "draft sidebar loaded before save");
   field("title").value = "Second draft";
   field("requirement").value = "second saved\n  line";
   field("criteria").value = "";
@@ -217,33 +231,29 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   assert.equal(updatedSecond.branch, "main");
   assert.equal((await json("/api/missions/drafts")).drafts.filter((draft) => draft.title === "Second draft").length, 1);
   (await buttonWith("返回")).click();
-  await buttonWith("草稿");
-
-  (await buttonWith("草稿")).click();
-  await buttonWith("First draft");
-  await buttonWith("Second draft");
-  await buttonWith("未命名草稿");
+  await buttonWith("发布 Mission");
+  (await buttonWith("发布 Mission")).click();
+  await until(() => draftRow("First draft") && draftRow("Second draft") && draftRow("未命名草稿"), "draft sidebar loaded");
   const holdFirst = holdDraft(firstDraft.id);
   const holdSecond = holdDraft(savedSecond.id);
+  field("title").value = "pending input";
   (await buttonWith("First draft")).click();
   await until(() => holdFirst.started, "first draft detail request started");
   (await buttonWith("Second draft")).click();
   await until(() => holdSecond.started, "second draft detail request started");
   holdFirst.release();
   await delay(30);
-  assert.equal(document.querySelector("#mission-heading").textContent, "草稿");
-  assert.equal(field("title"), null);
-  assert.ok(document.querySelector("#mission-body").textContent.includes("Second draft"));
+  assert.equal(document.querySelector("#mission-heading").textContent, "发布 Mission");
+  assert.equal(field("title").value, "pending input");
+  assert.ok(draftRow("First draft") && draftRow("Second draft"));
   holdSecond.release();
   await until(() => field("title")?.value === "Second draft", "latest selected draft opened after out-of-order responses");
   assert.equal(field("requirement").value, "second saved\n  line\nmore");
   assert.equal(field("branch")?.value, "main");
   (await buttonWith("返回")).click();
-  await buttonWith("草稿");
-  (await buttonWith("草稿")).click();
-  await buttonWith("First draft");
-  await buttonWith("Second draft");
-  await buttonWith("未命名草稿");
+  await buttonWith("发布 Mission");
+  (await buttonWith("发布 Mission")).click();
+  await until(() => draftRow("First draft") && draftRow("Second draft") && draftRow("未命名草稿"), "draft sidebar reloaded");
   (await buttonWith("First draft")).click();
   await until(() => field("title")?.value === "First draft", "first draft form loaded");
   assert.equal(field("requirement").value, "first saved requirement");
@@ -274,10 +284,9 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   assert.equal(failedThenSaved.requirement, "edited but unsaved");
   assert.equal((await json("/api/missions/drafts")).drafts.filter((draft) => draft.title === "First draft").length, 1);
   (await buttonWith("返回")).click();
-  await buttonWith("草稿");
-
-  (await buttonWith("草稿")).click();
-  await buttonWith("Invalid branch draft");
+  await buttonWith("发布 Mission");
+  (await buttonWith("发布 Mission")).click();
+  await until(() => draftRow("Invalid branch draft"), "invalid branch draft row");
   (await buttonWith("Invalid branch draft")).click();
   await until(() => {
     const branch = field("branch");
@@ -292,10 +301,9 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   }, "invalid draft branch corrected");
   assert.equal(fixedBranch.title, "Invalid branch draft");
   (await buttonWith("返回")).click();
-  await buttonWith("草稿");
-
-  (await buttonWith("草稿")).click();
-  await buttonWith("First draft");
+  await buttonWith("发布 Mission");
+  (await buttonWith("发布 Mission")).click();
+  await until(() => draftRow("First draft"), "first draft row for reload");
   (await buttonWith("First draft")).click();
   await until(() => field("title")?.value === "First draft", "first draft reloaded");
   await until(() => field("branch")?.value === "target", "first draft branch reloaded");
@@ -315,9 +323,9 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   assert.equal(retainedDraft.branch, "target");
   await until(() => document.querySelector("#mission-heading").textContent === "HTTP demo", "mission detail shown");
   document.querySelector("#mission-table-open").click();
-  await buttonWith("草稿");
-  (await buttonWith("草稿")).click();
-  await buttonWith("First draft");
+  await buttonWith("发布 Mission");
+  (await buttonWith("发布 Mission")).click();
+  await until(() => draftRow("First draft"), "draft still listed after publish");
   (await buttonWith("First draft")).click();
   await until(() => field("title")?.value === "First draft", "draft still loadable after publish");
   await until(() => field("branch")?.value === "target", "draft branch still loadable after publish");
@@ -621,4 +629,87 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   assert.equal(finalDashboard.missions.find((mission) => mission.id === secondId).review, null);
   assert.equal(finalDashboard.missions.find((mission) => mission.id === secondId).skipHumanReview, true);
   assert.equal(finalDashboard.counts[codex.id], 12);
+
+  const keepDraft = await json("/api/missions/drafts", "POST", {
+    title: "Keep draft", requirement: "keep original", criteria: "", directory: repo, branch: "target",
+  });
+  const otherDraft = await json("/api/missions/drafts", "POST", {
+    title: "Other draft", requirement: "other original", criteria: "", directory: repo, branch: "target",
+  });
+  const failDraft = await json("/api/missions/drafts", "POST", {
+    title: "Fail draft", requirement: "fail original", criteria: "", directory: repo, branch: "target",
+  });
+  document.querySelector("#mission-table-open").click();
+  await buttonWith("发布 Mission");
+  (await buttonWith("发布 Mission")).click();
+  await until(() => draftRow("Keep draft") && draftRow("Other draft") && draftRow("Fail draft"), "delete regression sidebar");
+  (await buttonWith("Keep draft")).click();
+  await until(() => field("title")?.value === "Keep draft", "keep draft loaded");
+  await until(() => field("branch")?.value === "target", "keep draft branch restored");
+  field("requirement").value = "keep unsaved edit";
+  const missionsBeforeDelete = (await json("/api/missions")).missions.length;
+  const otherDelete = draftRow("Other draft").querySelector(".mission-draft-delete");
+  assert.equal(otherDelete.type, "button");
+  assert.match(otherDelete.getAttribute("aria-label"), /Other draft/);
+  assert.match(draftRow("Keep draft").querySelector(".mission-draft-delete").getAttribute("aria-label"), /Keep draft/);
+  otherDelete.click();
+  await until(() => !draftRow("Other draft"), "other draft row removed");
+  assert.ok(draftRow("Keep draft"));
+  assert.ok(draftRow("Fail draft"));
+  assert.equal(document.querySelector("#mission-heading").textContent, "发布 Mission");
+  assert.equal(field("title").value, "Keep draft");
+  assert.equal(field("requirement").value, "keep unsaved edit");
+  assert.equal((await request("/api/missions/drafts/" + otherDraft.id)).status, 404);
+  assert.equal((await json("/api/missions")).missions.length, missionsBeforeDelete);
+  (await buttonWith("保存草稿")).click();
+  await until(() => document.querySelector("#mission-body").textContent.includes("草稿已保存"), "keep draft saved notice");
+  const updatedKeep = await until(async () => {
+    const record = await json("/api/missions/drafts/" + keepDraft.id);
+    return record.version === 2 && record.requirement === "keep unsaved edit" ? record : null;
+  }, "deleting other draft preserved current draft association");
+  assert.equal(updatedKeep.branch, "target");
+  assert.equal((await json("/api/missions/drafts")).drafts.filter((draft) => draft.title === "Keep draft").length, 1);
+
+  field("requirement").value = "before deleting current";
+  draftRow("Keep draft").querySelector(".mission-draft-delete").click();
+  await until(() => !draftRow("Keep draft"), "current draft row removed");
+  assert.equal(document.querySelector("#mission-heading").textContent, "发布 Mission");
+  assert.equal(field("title").value, "Keep draft");
+  assert.equal(field("requirement").value, "before deleting current");
+  assert.equal(field("branch").value, "target");
+  assert.ok(![...document.querySelectorAll("#mission-body .mission-draft-panel .mission-hint")]
+    .some((node) => !node.hidden && node.textContent === "草稿已保存"));
+  assert.equal((await request("/api/missions/drafts/" + keepDraft.id)).status, 404);
+  assert.equal((await request("/api/missions/drafts/" + keepDraft.id, "DELETE")).status, 204);
+  assert.equal((await request("/api/missions/drafts/" + keepDraft.id, "DELETE")).status, 204);
+  const anonymousDelete = await fetch(base + "/api/missions/drafts/" + keepDraft.id, { method: "DELETE" });
+  assert.equal(anonymousDelete.status, 401);
+  assert.ok((await anonymousDelete.json()).error);
+
+  (await buttonWith("保存草稿")).click();
+  await until(() => document.querySelector("#mission-body").textContent.includes("草稿已保存"), "replacement draft saved notice");
+  const replacement = await until(async () => {
+    const { drafts } = await json("/api/missions/drafts");
+    const item = drafts.find((draft) => draft.title === "Keep draft");
+    if (!item || item.id === keepDraft.id) return null;
+    const record = await json("/api/missions/drafts/" + item.id);
+    return record.version === 1 && record.requirement === "before deleting current" ? record : null;
+  }, "saving after deleting current draft creates new draft");
+  assert.notEqual(replacement.id, keepDraft.id);
+  assert.equal(replacement.branch, "target");
+  await until(() => draftRow("Keep draft"), "replacement draft row rendered");
+
+  field("requirement").value = "keep after failed delete";
+  failedDraftDeletes.add("/api/missions/drafts/" + failDraft.id);
+  draftRow("Fail draft").querySelector(".mission-draft-delete").click();
+  await until(() => document.querySelector("#mission-error").textContent.includes("delete failed"), "failed delete error shown");
+  assert.ok(draftRow("Fail draft"));
+  assert.equal(field("title").value, "Keep draft");
+  assert.equal(field("requirement").value, "keep after failed delete");
+  assert.equal(field("branch").value, "target");
+  draftRow("Fail draft").querySelector(".mission-draft-delete").click();
+  await until(() => !draftRow("Fail draft"), "failed delete retry removes row");
+  assert.equal((await request("/api/missions/drafts/" + failDraft.id)).status, 404);
+  assert.ok(draftRow("Keep draft"));
+  assert.equal(field("requirement").value, "keep after failed delete");
 });
