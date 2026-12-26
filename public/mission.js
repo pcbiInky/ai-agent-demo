@@ -21,6 +21,7 @@
   let detailId = "";
   let detailReviewId = "";
   let detailUpdatedAt = 0;
+  let detailDependencies = "";
   let formIdentity = 0;
   let draftListIdentity = 0;
   let draftSelection = 0;
@@ -58,6 +59,23 @@
   function hint(text) { return element("p", { class: "mission-hint" }, text); }
   function headingFor(text) { return element("h3", {}, text); }
   function roleName(id) { return model.roles.find((role) => role.id === id)?.name || id || "未配置"; }
+
+  function waitingForDependencies(mission) {
+    return mission.execution === "queued" && (mission.dependencies || []).some((dependency) => dependency.execution !== "done");
+  }
+
+  function displayStatus(mission) {
+    if (mission.execution === "blocked") return "执行阻塞";
+    if (mission.execution === "paused") return "已暂停";
+    if (waitingForDependencies(mission)) return "等待前置 Mission";
+    return mission.status;
+  }
+
+  function dependencyStatus(dependency) {
+    if (dependency.execution === "blocked") return "执行阻塞";
+    if (dependency.execution === "paused") return "已暂停";
+    return dependency.status;
+  }
 
   async function request(url, method = "GET", payload) {
     const response = await fetch(url, {
@@ -126,8 +144,10 @@
 
   function renderList() {
     listSignature = JSON.stringify(model.missions);
+    const statuses = new Set(model.missions.map(displayStatus));
+    if (statusFilter && !statuses.has(statusFilter)) statusFilter = "";
     const filter = element("select", { "aria-label": "筛选 Mission 状态" }, element("option", { value: "" }, "所有状态"));
-    for (const name of new Set(model.missions.map((mission) => mission.status))) filter.append(element("option", { value: name }, name));
+    for (const name of statuses) filter.append(element("option", { value: name }, name));
     filter.value = statusFilter;
     filter.addEventListener("change", () => { statusFilter = filter.value; renderList(); });
     body.replaceChildren(bar(
@@ -138,7 +158,7 @@
       roleFilter ? button(roleName(roleFilter) + " · 清除筛选", () => { roleFilter = ""; renderList(); }) : null,
     ));
     const rows = model.missions.filter((item) =>
-      (!statusFilter || item.status === statusFilter) &&
+      (!statusFilter || displayStatus(item) === statusFilter) &&
       (!roleFilter || item.completions.some((entry) => entry.roleId === roleFilter)));
     if (!rows.length) {
       body.append(hint(roleFilter ? "该角色暂无完成任务" : "暂无 Mission"));
@@ -155,7 +175,7 @@
       ...["Mission", "阶段", "目标分支", roleFilter ? "已完成任务" : "会话"].map((title) => element("th", { scope: "col" }, title)))));
     const rowsElement = element("tbody");
     for (const mission of rows) {
-      const status = mission.execution === "blocked" ? "执行阻塞" : mission.execution === "paused" ? "已暂停" : mission.status;
+      const status = displayStatus(mission);
       rowsElement.append(element("tr", {},
         element("td", {}, button(mission.title, () => openDetail(mission.id))),
         element("td", {}, element("span", { class: "mission-status" }, status), mission.error ? hint(mission.error) : null),
@@ -206,7 +226,10 @@
       event.preventDefault();
       notice.textContent = "";
       control.disabled = true;
-      try { await handler(Object.fromEntries(new FormData(form))); }
+      try {
+        const formData = new FormData(form);
+        await handler(Object.fromEntries(formData), formData);
+      }
       catch (error) { notice.textContent = error.message; }
       finally { control.disabled = false; }
     });
@@ -282,6 +305,15 @@
         label("验收标准", criteriaInput),
         label("免人工评审", skipReviewInput),
       );
+      const options = element("div", { class: "mission-dependency-options" });
+      for (const item of model.missions) {
+        options.append(element("label", { class: "mission-dependency-option" },
+          element("input", { type: "checkbox", name: "dependencyIds", value: item.id }),
+          element("span", {}, item.title + " · " + item.branch + " · " + displayStatus(item))));
+      }
+      if (!options.childElementCount) options.append(hint("暂无可选 Mission"));
+      form.append(element("div", { class: "mission-field" },
+        element("span", {}, "前置 Mission"), options));
     }
     const directory = element("input", { name: "directory", required: "", placeholder: "/path/to/repository" });
     directory.value = mission ? mission.repo.directory : draft?.directory ?? "";
@@ -410,7 +442,10 @@
           });
           await openDetail(item.id);
         } else {
-          const item = await request("/api/missions", "POST", fields());
+          const item = await request("/api/missions", "POST", {
+            ...fields(),
+            dependencyIds: new FormData(form).getAll("dependencyIds"),
+          });
           await openDetail(item.id);
         }
       } catch (error) {
@@ -513,6 +548,7 @@
     const mission = await request(missionUrl(id));
     if (!dialog.open || detailId !== id || screen !== (reviewId ? "review" : "detail")) return;
     detailUpdatedAt = mission.updatedAt;
+    detailDependencies = JSON.stringify(mission.dependencies || []);
     heading.textContent = mission.title;
     body.append(bar(
       button(reviewId ? "返回待办" : "返回 Mission Table", reviewId ? openPermissions : () => openList()),
@@ -520,7 +556,7 @@
       !mission.sessionId ? button("修改目标", () => showForm(mission)) : null,
     ));
     body.append(
-      hint(mission.status + (mission.error ? " · " + mission.error : "")),
+      hint(displayStatus(mission) + (mission.error ? " · " + mission.error : "")),
       hint(mission.repo.directory + " @ " + mission.repo.branch),
       hint("免评审：" + (mission.skipHumanReview ? "已开启" : "已关闭")),
     );
@@ -529,6 +565,16 @@
       if (!review) throw new Error("评审记录已不可用");
       appendReview(body, mission, review);
       return;
+    }
+    if (mission.dependencyIds?.length) {
+      body.append(headingFor("前置 Mission"));
+      for (const dependency of mission.dependencies || []) {
+        if (dependency.status == null && dependency.execution == null) {
+          body.append(hint("前置 Mission 不可用 · " + dependency.id));
+        } else {
+          body.append(bar(button(dependency.title + " · " + dependencyStatus(dependency), () => openDetail(dependency.id))));
+        }
+      }
     }
     const controls = [];
     for (const [execution, path, text] of [
@@ -606,8 +652,11 @@
     await loadDashboard();
     if (!dialog.open) return;
     if (screen === "list" && listSignature !== JSON.stringify(model.missions)) renderList();
-    if (screen === "detail" && !body.querySelector("details[open]") &&
-      model.missions.find((item) => item.id === detailId)?.updatedAt > detailUpdatedAt) await openDetail(detailId);
+    if (screen === "detail" && !body.querySelector("details[open]")) {
+      const current = model.missions.find((item) => item.id === detailId);
+      if (current && (current.updatedAt > detailUpdatedAt ||
+        JSON.stringify(current.dependencies || []) !== detailDependencies)) await openDetail(detailId);
+    }
     if (screen === "review") {
       const pending = model.missions.find((item) => item.id === detailId)?.review;
       if (!pending || pending.id !== detailReviewId) await openPermissions();
