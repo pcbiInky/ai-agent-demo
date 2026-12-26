@@ -1,0 +1,309 @@
+"use strict";
+
+// Mission Table 状态卡（桌面侧栏 + 窄屏快捷入口）的 jsdom 回归测试。
+// 覆盖：首屏占位、空列表、混合状态、全部完成、失败保留与恢复刷新、
+//       两个入口打开默认列表、列表筛选不改变顶部摘要、角色统计与 Permission 徽标。
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { test } = require("node:test");
+const { JSDOM } = require("jsdom");
+
+const html = fs.readFileSync(path.join(__dirname, "..", "public", "index.html"), "utf8");
+const missionJs = fs.readFileSync(path.join(__dirname, "..", "public", "mission.js"), "utf8");
+const missionCss = fs.readFileSync(path.join(__dirname, "..", "public", "mission.css"), "utf8");
+
+function jsonResponse(payload) {
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "application/json" : null) },
+    json: async () => payload,
+    text: async () => JSON.stringify(payload),
+  };
+}
+
+function waitFor(predicate, message) {
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + 1500;
+    const check = () => {
+      try {
+        if (predicate()) return resolve();
+      } catch (error) {
+        return reject(error);
+      }
+      if (Date.now() > deadline) return reject(new Error(message || "等待条件超时"));
+      setTimeout(check, 5);
+    };
+    check();
+  });
+}
+
+function mission(id, execution, extra = {}) {
+  return {
+    id,
+    title: "Mission " + id,
+    status: extra.status || execution,
+    execution,
+    review: null,
+    error: null,
+    directory: "/tmp/repo",
+    branch: "main",
+    sessionId: "sess-" + id,
+    completions: [],
+    ...extra,
+  };
+}
+
+const MIXED_MISSIONS = [
+  mission("m1", "done", { status: "已完成", completions: [{ roleId: "role-1", kind: "development" }] }),
+  mission("m2", "queued", { status: "排队中" }),
+  mission("m3", "running", { status: "运行中" }),
+  mission("m4", "awaiting-review", {
+    status: "待方案评审",
+    review: { id: "review-1", kind: "design" },
+    completions: [{ roleId: "role-1", kind: "design" }],
+  }),
+  mission("m5", "paused", { status: "已暂停" }),
+  mission("m6", "blocked", { status: "阻塞" }),
+];
+
+const MIXED_PAYLOAD = {
+  missions: MIXED_MISSIONS,
+  counts: { "role-1": 4 },
+  toolApprovals: [{ requestId: "tool-1", character: "YYF", toolName: "bash", input: { command: "pwd" }, sessionId: "sess-m1" }],
+};
+
+function createHarness(options = {}) {
+  const state = {
+    missionReplies: options.initial !== undefined ? [options.initial] : [],
+    currentMission: options.currentMission || { missions: [], counts: {}, toolApprovals: [] },
+    roles: options.roles || [{ id: "role-1", name: "SE" }, { id: "role-2", name: "Dev" }],
+    missionRequests: 0,
+    roleRequests: 0,
+    charRenders: 0,
+    intervalCallbacks: [],
+  };
+  const resolveReply = (reply) => {
+    if (reply instanceof Error) return Promise.reject(reply);
+    if (reply && reply.__deferred) {
+      return new Promise((resolve, reject) => {
+        reply.resolve = (payload) => resolve(jsonResponse(payload));
+        reply.reject = (error) => reject(error);
+      });
+    }
+    if (typeof reply === "function") return reply();
+    return Promise.resolve(jsonResponse(reply));
+  };
+  const dom = new JSDOM(html, {
+    runScripts: "outside-only",
+    url: "http://localhost/",
+    beforeParse(window) {
+      window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+      window.HTMLDialogElement.prototype.close = function () { this.open = false; };
+      window.setInterval = (callback) => {
+        state.intervalCallbacks.push(callback);
+        return state.intervalCallbacks.length;
+      };
+      window.clearInterval = () => {};
+      window.renderCharStatuses = () => { state.charRenders += 1; };
+      window.fetch = async (url) => {
+        const target = String(url);
+        if (target.endsWith("/api/missions")) {
+          state.missionRequests += 1;
+          const reply = state.missionReplies.length ? state.missionReplies.shift() : state.currentMission;
+          return resolveReply(reply);
+        }
+        if (target.endsWith("/api/roles")) {
+          state.roleRequests += 1;
+          return jsonResponse({ roles: state.roles });
+        }
+        return jsonResponse({});
+      };
+    },
+  });
+  dom.window.eval(missionJs);
+
+  const document = dom.window.document;
+  const dialog = document.querySelector("#mission-dialog");
+  const entries = [...document.querySelectorAll("[data-mission-open]")];
+  const desktop = document.querySelector("#mission-table-open");
+  const mobile = entries.find((entry) => entry !== desktop);
+
+  function summary(entry) {
+    return {
+      active: entry.querySelector('[data-mission-count="active"]').textContent,
+      done: entry.querySelector('[data-mission-count="done"]').textContent,
+      total: entry.querySelector('[data-mission-count="total"]').textContent,
+      progress: entry.querySelector("[data-mission-progress-fill]").style.width,
+    };
+  }
+  function assertBoth(expected) {
+    assert.equal(entries.length, 2, "应有桌面端和窄屏端两个 Mission 入口");
+    assert.deepEqual(summary(desktop), expected, "桌面端摘要");
+    assert.deepEqual(summary(mobile), expected, "窄屏端摘要");
+  }
+  function badges() {
+    return [...document.querySelectorAll("[data-permission-count]")];
+  }
+  async function poll() {
+    assert.ok(state.intervalCallbacks.length >= 1, "mission.js 应注册 5 秒刷新定时器");
+    await state.intervalCallbacks[0]();
+  }
+  async function openFrom(entry, expectedRows) {
+    entry.click();
+    await waitFor(() => {
+      if (!dialog.open) return false;
+      if (expectedRows === 0) return Boolean(document.querySelector("#mission-body h3"));
+      return document.querySelectorAll("#mission-body table tbody tr").length === expectedRows;
+    }, "Mission Table 列表未渲染");
+  }
+
+  return {
+    dom,
+    window: dom.window,
+    document,
+    dialog,
+    entries,
+    desktop,
+    mobile,
+    state,
+    summary,
+    assertBoth,
+    badges,
+    poll,
+    openFrom,
+    close() { dom.window.close(); },
+  };
+}
+
+test("Mission 状态卡在两个入口使用一致的标题、指标和装饰性进度节点", () => {
+  const dom = new JSDOM(html);
+  const document = dom.window.document;
+  const entries = [...document.querySelectorAll("[data-mission-open]")];
+  assert.equal(entries.length, 2, "页面应保留桌面端和窄屏端两个 Mission 入口");
+  const desktop = document.querySelector("#mission-table-open");
+  assert.ok(desktop && entries.includes(desktop), "桌面入口保留 #mission-table-open");
+  assert.equal(entries.filter((entry) => entry.id === "mission-table-open").length, 1);
+  for (const entry of entries) {
+    assert.equal(entry.tagName, "BUTTON");
+    assert.equal(entry.getAttribute("type"), "button");
+    assert.equal(entry.getAttribute("aria-haspopup"), "dialog");
+    assert.equal(entry.querySelector(".mission-summary-title").textContent, "Mission Table");
+    assert.deepEqual(
+      [...entry.querySelectorAll("[data-mission-count]")].map((node) => node.dataset.missionCount),
+      ["active", "done", "total"],
+    );
+    assert.match(entry.textContent, /进行中\s*—/);
+    assert.match(entry.textContent, /已完成\s*—/);
+    assert.match(entry.textContent, /总数\s*—/);
+    const progress = entry.querySelector(".mission-summary-progress");
+    assert.ok(progress, "每个入口都有进度条");
+    assert.equal(progress.getAttribute("aria-hidden"), "true", "进度条是装饰节点");
+    assert.ok(progress.querySelector("[data-mission-progress-fill]"), "进度条包含填充节点");
+  }
+  const permissions = [...document.querySelectorAll("[data-permission-open]")];
+  assert.equal(permissions.length, 2, "Permission Table 入口保留在快捷区");
+  assert.ok(document.querySelector("#permission-table-open"));
+  assert.equal(document.querySelectorAll("[data-permission-count]").length, 2);
+
+  assert.match(missionCss, /\.mission-summary-card\s*\{[^}]*background:\s*var\(--sidebar-bg\)/);
+  assert.match(missionCss, /\.mission-summary-card\s*\{[^}]*border:\s*1px solid var\(--border\)/);
+  assert.match(missionCss, /\.mission-summary-card\s*\{[^}]*border-radius:\s*var\(--radius\)/);
+  assert.match(missionCss, /\.mission-summary-card:focus-visible/);
+  const colors = ["active", "done", "total"].map((name) => {
+    const match = missionCss.match(new RegExp("\\.mission-summary-" + name + " \\.mission-summary-number\\s*\\{\\s*color:\\s*([^;]+);"));
+    assert.ok(match, name + " 数字颜色规则缺失");
+    return match[1].trim().toLowerCase();
+  });
+  assert.equal(new Set(colors).size, 3, "进行中、已完成、总数的数字颜色应互不相同");
+  assert.match(missionCss, /@media \(max-width: 1100px\)/);
+  assert.match(missionCss, /flex-wrap:\s*wrap/);
+  dom.window.close();
+});
+
+test("Mission 摘要覆盖首屏占位、空列表、混合状态、失败保留与恢复刷新", async (t) => {
+  const deferred = { __deferred: true };
+  const harness = createHarness({ initial: deferred });
+  t.after(() => harness.close());
+
+  harness.assertBoth({ active: "—", done: "—", total: "—", progress: "" });
+
+  deferred.resolve({ missions: [], counts: { "role-1": 0 }, toolApprovals: [] });
+  await waitFor(() => harness.summary(harness.desktop).active === "0", "空列表摘要未更新");
+  harness.assertBoth({ active: "0", done: "0", total: "0", progress: "0%" });
+  for (const badge of harness.badges()) assert.equal(badge.hidden, true, "无待办时 Permission 徽标隐藏");
+  assert.ok(harness.state.charRenders >= 1, "counts 变化后应刷新角色状态");
+
+  harness.state.currentMission = MIXED_PAYLOAD;
+  await harness.poll();
+  harness.assertBoth({ active: "5", done: "1", total: "6", progress: "16.67%" });
+  for (const badge of harness.badges()) {
+    assert.equal(badge.hidden, false);
+    assert.equal(badge.textContent, "2");
+  }
+  assert.equal(harness.window.missionUI.count("role-1"), 4);
+  assert.equal(harness.window.missionUI.count("missing"), 0);
+
+  harness.state.currentMission = new Error("network down");
+  await harness.poll();
+  harness.assertBoth({ active: "5", done: "1", total: "6", progress: "16.67%" });
+
+  const queuedDone = MIXED_MISSIONS.map((item) =>
+    item.id === "m2" ? { ...item, execution: "done", status: "已完成" } : item);
+  harness.state.currentMission = { ...MIXED_PAYLOAD, missions: queuedDone };
+  await harness.poll();
+  harness.assertBoth({ active: "4", done: "2", total: "6", progress: "33.33%" });
+
+  const allDone = queuedDone.map((item) => ({ ...item, execution: "done", status: "已完成", review: null }));
+  harness.state.currentMission = { ...MIXED_PAYLOAD, missions: allDone, toolApprovals: [] };
+  await harness.poll();
+  harness.assertBoth({ active: "0", done: "6", total: "6", progress: "100%" });
+  for (const badge of harness.badges()) assert.equal(badge.hidden, true);
+});
+
+test("两个入口打开默认列表，筛选不改变摘要，弹窗关闭时仍随轮询刷新", async (t) => {
+  const harness = createHarness({ initial: MIXED_PAYLOAD, currentMission: MIXED_PAYLOAD });
+  t.after(() => harness.close());
+  await waitFor(() => harness.summary(harness.desktop).active === "5", "首屏摘要未更新");
+  const mixedExpected = { active: "5", done: "1", total: "6", progress: "16.67%" };
+  harness.assertBoth(mixedExpected);
+
+  await harness.openFrom(harness.desktop, 6);
+  const statusFilter = harness.document.querySelector('#mission-body select[aria-label="筛选 Mission 状态"]');
+  assert.ok(statusFilter);
+  assert.equal(statusFilter.value, "");
+  statusFilter.value = "排队中";
+  statusFilter.dispatchEvent(new harness.window.Event("change", { bubbles: true }));
+  assert.equal(harness.document.querySelectorAll("#mission-body table tbody tr").length, 1);
+  harness.assertBoth(mixedExpected);
+
+  harness.document.querySelector("#mission-close").click();
+  assert.equal(harness.dialog.open, false);
+  const runningDone = MIXED_MISSIONS.map((item) =>
+    item.id === "m3" ? { ...item, execution: "done", status: "已完成" } : item);
+  const updatedPayload = { ...MIXED_PAYLOAD, missions: runningDone };
+  harness.state.currentMission = updatedPayload;
+  await harness.poll();
+  const updatedExpected = { active: "4", done: "2", total: "6", progress: "33.33%" };
+  harness.assertBoth(updatedExpected);
+
+  await harness.openFrom(harness.mobile, 6);
+  const statusFilterAfter = harness.document.querySelector('#mission-body select[aria-label="筛选 Mission 状态"]');
+  assert.equal(statusFilterAfter.value, "", "重新打开列表应恢复默认状态筛选");
+  harness.assertBoth(updatedExpected);
+
+  const roleControl = harness.document.createElement("button");
+  roleControl.dataset.missionRole = "role-1";
+  roleControl.textContent = "角色入口";
+  harness.document.body.append(roleControl);
+  roleControl.click();
+  await waitFor(() => harness.document.querySelectorAll("#mission-body table tbody tr").length === 2,
+    "角色筛选后的列表未渲染");
+  harness.assertBoth(updatedExpected);
+
+  harness.state.currentMission = new Error("offline");
+  await harness.poll();
+  harness.assertBoth(updatedExpected);
+});

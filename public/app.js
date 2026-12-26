@@ -222,6 +222,12 @@ function renderSessionMeta() {
     $chatSubtitle.textContent = state.sessionMeta?.workingDirectory || "未设置";
     $chatSubtitle.title = state.sessionMeta?.workingDirectory || "";
   }
+  if ($input && $sendBtn) {
+    const managed = Boolean(state.sessionMeta?.missionManaged);
+    $input.disabled = managed;
+    $sendBtn.disabled = managed;
+    $input.placeholder = managed ? "在 Mission Table 调度此会话" : "输入消息... (@ 召唤角色)";
+  }
 }
 
 function setupSessionMetaEditor() {
@@ -364,7 +370,7 @@ function openWorkspaceDirectoryPicker($input, $error, returnFocusEl = null) {
       </div>
     </div>
   `;
-  document.body.appendChild(picker);
+  ($input?.closest("dialog[open]") || document.body).appendChild(picker);
 
   const $panel = picker.querySelector(".workspace-picker-panel");
   const $roots = picker.querySelector("#workspace-roots");
@@ -584,6 +590,7 @@ function openWorkspaceDirectoryPicker($input, $error, returnFocusEl = null) {
   $selectBtn.addEventListener("click", () => {
     if (!currentData || $selectBtn.disabled) return;
     $input.value = currentData.current;
+    $input.dispatchEvent(new Event("input", { bubbles: true }));
     if ($error) $error.textContent = "";
     close();
   });
@@ -709,6 +716,11 @@ function connectSSE() {
   // 重载窗口内的事件由服务端 journal 保留，重连后补发，不会丢。
   es.addEventListener("resync", () => {
     handleSSEResync(es);
+  });
+
+  es.addEventListener("mission-message", (e) => {
+    const message = JSON.parse(e.data);
+    appendUserMessage(message.text, message.timestamp);
   });
 
   es.addEventListener("thinking", (e) => {
@@ -2859,6 +2871,7 @@ function renderCharStatuses() {
         <span class="role-card-status">${label}</span>
         <button class="btn-remove-member" title="移出会话" data-role-id="${member.id}" data-name="${escapeHtml(name)}">×</button>
       </div>
+      <button class="mission-role-count" type="button" data-mission-role="${escapeAttribute(member.id)}">已完成任务 ${window.missionUI?.count(member.id) || 0}</button>
       ${usageSection}
       ${footerSection}
     `;

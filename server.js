@@ -22,7 +22,10 @@ const { createAccessGate, resolveAccessToken, resolveInternalHost } = require(".
 const {
   resolveWorkspaceRoots,
   createWorkspaceDirectoriesHandler,
+  isWithinRoot,
 } = require("./lib/workspace-browser");
+const { createMissionWorkflow } = require("./lib/mission-workflow");
+const { registerMissionRoutes, missionPrompt } = require("./lib/mission-routes");
 const deepseekWebSearch = require("./lib/deepseek-web-search");
 
 const app = express();
@@ -45,7 +48,7 @@ const access = resolveAccessToken({
 });
 // 门禁启用时本机 permission-server / MCP 回报也要凭证：把内部令牌交给子进程，
 // 它只在 /api/permission-request、/api/permission-response、/api/tool-result、
-// /api/mcp-send-message、/api/web-search 五条内部路由上有效，读不到会话历史与文件快照
+// /api/mcp-send-message、/api/web-search 和 /api/missions/mcp 上有效，读不到会话历史与文件快照
 if (access.enabled && access.internalToken) {
   process.env.PERMISSION_INTERNAL_TOKEN = access.internalToken;
 }
@@ -479,6 +482,8 @@ function consumeApproval(requestId, requiredToolName) {
 app.use(createAccessGate(access));
 // 编辑快照不再按 80KB 截断；只放宽执行结果回报的传输上限，其他接口仍用默认 100KB。
 app.use("/api/tool-result", express.json({ limit: "100mb" }));
+app.use("/api/missions/mcp", express.json({ limit: "512kb" }));
+app.use("/api/missions/drafts", express.json({ limit: "512kb" }));
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
 // Markdown 使用同源浏览器资源，仅提供页面用到的文件。
@@ -499,6 +504,56 @@ app.use("/vendor/mermaid", express.static(path.join(__dirname, "node_modules", "
 
 // ── API: 工作目录浏览（只读，注册在访问门禁之后）──────────
 app.get("/api/workspace/directories", createWorkspaceDirectoriesHandler({ roots: WORKSPACE_BROWSER_ROOTS }));
+
+const missionWorkflow = process.getBuiltinModule?.("node:sqlite") && createMissionWorkflow({
+  storage: process.env.MISSION_DB_PATH || path.join(__dirname, "role-system", "data", "missions.sqlite"),
+  getRole: roleStore.getRoleById,
+  resolveDirectory(value) {
+    const directory = fs.realpathSync(normalizeWorkingDirectory(value));
+    const allowed = WORKSPACE_BROWSER_ROOTS.some((root) => {
+      try { return isWithinRoot(directory, fs.realpathSync(root.path)); } catch { return false; }
+    });
+    if (!allowed) throw new Error("目标代码目录超出可浏览范围");
+    return directory;
+  },
+  openSession(mission) {
+    const memberIds = [...new Set(Object.values(mission.roles))];
+    const session = sessionStore.getOrCreateSession(mission.sessionId, memberIds, { workingDirectory: mission.repo.directory });
+    if (!session.titleCustomized) {
+      sessionStore.updateSessionMeta(mission.sessionId, { title: `Mission · ${mission.title} · ${mission.id.slice(0, 8)}` });
+    }
+    for (const roleId of memberIds) {
+      if (!session.members[roleId]) sessionStore.inviteToSession(mission.sessionId, roleId);
+    }
+  },
+  postEvent(sessionId, entry) {
+    if (readLogMessages(sessionId).some((message) => message.id === entry.id)) return;
+    const message = { ...entry, role: "user", source: "mission", text: "Mission · " + entry.text };
+    appendToLog(sessionId, message);
+    emitSSE(sessionId, "mission-message", message);
+  },
+  runRole(task) {
+    return new Promise((resolve, reject) => {
+      const prompt = missionPrompt(task.context);
+      const name = task.role.name;
+      enqueueInvoke(task.sessionId, task.role.cli, prompt, name, resolve, reject, {
+        missionRun: { id: task.runId, tree: task.tree, cwd: task.cwd, onSpawn: task.onSpawn, previousSession: task.previousSession },
+        externalSignal: task.signal,
+        skillDecision: buildSkillDecision(task.sessionId, prompt, name),
+        thinkingMessageId: task.messageId,
+      });
+    });
+  },
+});
+
+if (missionWorkflow) {
+  registerMissionRoutes(app, missionWorkflow, () => {
+    const sessionIds = [...new Set([...pendingPermissions.values()].map((entry) => entry.browserSessionId))];
+    return sessionIds.flatMap((id) => listPendingPermissions(id).map((entry) => ({ ...entry, sessionId: id })));
+  });
+} else {
+  app.use("/api/missions", (_req, res) => res.status(503).json({ error: "Mission 工作流需要 Node.js 22.13 或更新版本" }));
+}
 
 // ── API: 角色列表（兼容旧前端 + 新前端）─────────────────
 app.get("/api/characters", (_req, res) => {
@@ -591,7 +646,7 @@ app.get("/api/sessions/:sessionId", (req, res) => {
   const session = sessionStore.getOrCreateSession(sessionId);
   const memberIds = sessionStore.getSessionMembers(sessionId);
   const members = memberIds.map(id => roleStore.getRoleById(id)).filter(Boolean);
-  res.json({ session: withDisplayTitle(sessionId, session), members });
+  res.json({ session: { ...withDisplayTitle(sessionId, session), missionManaged: missionWorkflow?.hasSession(sessionId) }, members });
 });
 
 app.patch("/api/sessions/:sessionId", (req, res) => {
@@ -981,6 +1036,10 @@ app.post("/api/chat", (req, res) => {
     return res.status(400).json({ error: "text 和 sessionId 不能为空" });
   }
 
+  if (missionWorkflow?.hasSession(sessionId)) {
+    return res.status(409).json({ error: "Mission 专属会话由工作流调度，请在 Mission Table 操作" });
+  }
+
   // 确保会话存在（如果是旧会话没有 session 文件，用所有未归档角色初始化）
   const allActiveIds = roleStore.listRoles().map((r) => r.id);
   sessionStore.getOrCreateSession(sessionId, allActiveIds);
@@ -1276,6 +1335,8 @@ function enqueueInvoke(browserSessionId, cli, prompt, character, onResult, onErr
     invokeContext = null,
     thinkingMessageId = null,
     thinkingThreadId = null,
+    missionRun = null,
+    externalSignal = null,
   } = options;
   const roleConfig = getRoleConfig(character);
   const roleId = roleConfig?.id || character;
@@ -1293,6 +1354,9 @@ function enqueueInvoke(browserSessionId, cli, prompt, character, onResult, onErr
   const roleModel = fullRole?.model || model;
 
   const abortController = new AbortController();
+  const abortExternal = () => abortController.abort();
+  if (externalSignal?.aborted) abortExternal();
+  else externalSignal?.addEventListener("abort", abortExternal, { once: true });
   // 同一角色可能有排队中的 invoke：控制器按 key 收进 Set，终止时对排队与
   // 执行中的实例一并生效；直接 set 覆盖会让正在跑的那个收不到终止
   let abortControllers = invokeAbortControllers.get(key);
@@ -1317,7 +1381,7 @@ function enqueueInvoke(browserSessionId, cli, prompt, character, onResult, onErr
         throw err;
       }
       // 从落盘的 session-context 读取 provider sessionId
-      const cliSessionId = sessionStore.getProviderSessionId(browserSessionId, roleId);
+      const cliSessionId = missionRun ? missionRun.previousSession : sessionStore.getProviderSessionId(browserSessionId, roleId);
       const sendCountBefore = getMcpSendCount(browserSessionId, character);
       resetInvokeSendGuard(browserSessionId, character);
       setActiveThinking(browserSessionId, character, thinkingMessageId, thinkingThreadId);
@@ -1328,13 +1392,14 @@ function enqueueInvoke(browserSessionId, cli, prompt, character, onResult, onErr
       } else {
         invokeChainCallers.delete(chainKey);
       }
-      const workingDirectory = sessionStore.readSession(browserSessionId)?.workingDirectory || "";
+      const workingDirectory = missionRun?.cwd || sessionStore.readSession(browserSessionId)?.workingDirectory || "";
       const result = await invoke(cli, prompt, cliSessionId || undefined, {
         browserSessionId,
         character,
         model: roleModel,
-        permissionServerPort: String(PORT),
+        permissionServerPort: String(missionRun ? serverInstance.address()?.port || PORT : PORT),
         workingDirectory,
+        missionRun,
         signal: abortController.signal,
         skillDecision,
         onRuntimeEvent: (runtimeEvent) => {
@@ -1361,7 +1426,7 @@ function enqueueInvoke(browserSessionId, cli, prompt, character, onResult, onErr
       const sendCountAfter = getMcpSendCount(browserSessionId, character);
       result.usedMcpSendMessage = sendCountAfter > sendCountBefore;
       // 落盘 provider sessionId
-      sessionStore.setProviderSessionId(browserSessionId, roleId, result.sessionId);
+      if (!missionRun) sessionStore.setProviderSessionId(browserSessionId, roleId, result.sessionId);
       recordSkillTrace(browserSessionId, skillDecision, "ok");
       flushThinkingToLog(thinkingLogKey, { final: true });
       clearActiveThinking(browserSessionId, character, thinkingMessageId);
@@ -1382,6 +1447,7 @@ function enqueueInvoke(browserSessionId, cli, prompt, character, onResult, onErr
       }
       runQueueCallback(onError, err, "onError");
     } finally {
+      externalSignal?.removeEventListener("abort", abortExternal);
       abortControllers.delete(abortController);
       if (abortControllers.size === 0) invokeAbortControllers.delete(key);
       if (chainKey) invokeChainCallers.delete(chainKey);
@@ -1976,6 +2042,9 @@ app.post("/api/mcp-send-message", (req, res) => {
   if (!getRoleConfig(character)) {
     return res.status(400).json({ error: `未知角色: ${character}` });
   }
+  if (missionWorkflow?.hasSession(browserSessionId) && Array.isArray(atTargets) && atTargets.length) {
+    return res.status(409).json({ error: "Mission 后续角色由工作流调度，atTargets 须为空" });
+  }
   if (!consumeInvokeSendQuota(browserSessionId, character)) {
     return res.status(409).json({ error: "同一轮 invoke 只能成功发送一条消息；若首次发送失败，可根据错误原因修正后重试" });
   }
@@ -2071,6 +2140,7 @@ app.post("/api/abort-invoke", (req, res) => {
   if (!controllers || controllers.size === 0) {
     return res.json({ ok: true, aborted: false, reason: "该角色当前没有活跃的 invoke" });
   }
+  missionWorkflow?.pauseSession(browserSessionId);
   // 终止对该 key 下所有实例生效：正在执行的 + 排队中的
   for (const controller of controllers) controller.abort();
   console.log(`[用户终止] ${character} (${abortKey})，共 ${controllers.size} 个 invoke 实例`);
@@ -2124,6 +2194,7 @@ app.get("/api/sessions/:sessionId/skill-traces", (req, res) => {
 });
 
 function closeServer() {
+  missionWorkflow?.stop();
   cleanupMcpRegistrations();
   if (serverInstance) {
     serverInstance.close();
@@ -2161,6 +2232,7 @@ const serverInstance = app.listen(PORT, HOST, () => {
   const actualPort = typeof address === "object" && address ? address.port : PORT;
   const bound = typeof address === "object" && address ? address.address : HOST;
   console.log(`AI Chat Arena 已启动: http://${bound}:${actualPort}`);
+  missionWorkflow?.start();
   if (access.enabled) {
     const remoteHost = bound === "0.0.0.0" || bound === "::" ? "<本机IP>" : bound;
     const mode = access.hostExposed ? "跨设备模式已开启" : "已开启令牌门禁（仍只监听回环地址，适用于本机 TLS 反向代理对外发布）";
