@@ -13,6 +13,7 @@
   let statusFilter = "";
   let listSignature = "";
   let detailId = "";
+  let detailReviewId = "";
   let detailUpdatedAt = 0;
 
   function element(tag, attrs = {}, ...children) {
@@ -187,11 +188,14 @@
   function showForm(mission) {
     show("form", mission ? "修改 Mission 目标" : "发布 Mission");
     const form = element("form", { class: "mission-form" });
+    let skipReviewInput = null;
     if (!mission) {
+      skipReviewInput = element("input", { name: "skipHumanReview", type: "checkbox" });
       form.append(
         label("标题", element("input", { name: "title", required: "", maxlength: "150" })),
         label("需求", element("textarea", { name: "requirement", required: "", rows: "4" })),
         label("验收标准", element("textarea", { name: "criteria", required: "", rows: "3" })),
+        label("免人工评审", skipReviewInput),
       );
     }
     const directory = element("input", { name: "directory", required: "", value: mission?.repo.directory || "", placeholder: "/path/to/repository" });
@@ -209,6 +213,7 @@
     directory.addEventListener("input", resetBranch);
     form.append(label("目标代码目录", directory), bar(browse, load), label("目标分支", branch));
     submit(form, mission ? "保存目标" : "发布", async (data) => {
+      if (skipReviewInput) data.skipHumanReview = skipReviewInput.checked;
       const item = mission
         ? await request(missionUrl(mission.id) + "/target", "PATCH", data)
         : await request("/api/missions", "POST", data);
@@ -280,7 +285,10 @@
       parent.append(archive("历轮提交", element("pre", { class: "mission-code" }, logs.join("\n"))));
     }
     if (review.decision) {
-      parent.append(hint((review.decision === "pass" ? "已通过" : "已打回") + (review.comment ? " · " + review.comment : "")));
+      const label = review.decisionSource === "automatic"
+        ? "免评审 · 自动通过"
+        : (review.decision === "pass" ? "已通过" : "已打回") + (review.comment ? " · " + review.comment : "");
+      parent.append(hint(label));
       return;
     }
     async function decide(decision, comment = "") {
@@ -299,6 +307,7 @@
   async function openDetail(id, reviewId) {
     show(reviewId ? "review" : "detail", reviewId ? "Permission Table" : "Mission 详情");
     detailId = id;
+    detailReviewId = reviewId || "";
     const mission = await request(missionUrl(id));
     if (!dialog.open || detailId !== id || screen !== (reviewId ? "review" : "detail")) return;
     detailUpdatedAt = mission.updatedAt;
@@ -311,6 +320,7 @@
     body.append(
       hint(mission.status + (mission.error ? " · " + mission.error : "")),
       hint(mission.repo.directory + " @ " + mission.repo.branch),
+      hint("免评审：" + (mission.skipHumanReview ? "已开启" : "已关闭")),
     );
     if (reviewId) {
       const review = mission.reviews.find((item) => item.id === reviewId);
@@ -330,6 +340,13 @@
       }));
     }
     if (controls.length) body.append(bar(...controls));
+    if (mission.status !== "已完成" && mission.execution !== "done") {
+      body.append(bar(button(mission.skipHumanReview ? "关闭免评审" : "开启免评审", async () => {
+        await request(missionUrl(id) + "/review-policy", "PATCH", { skipHumanReview: !mission.skipHumanReview });
+        await loadDashboard();
+        await openDetail(id);
+      })));
+    }
     if (mission.cleanup) body.append(hint(mission.cleanup + (mission.cleanupError ? " · " + mission.cleanupError : "")));
     if (mission.devTreeReady) body.append(hint("开发 worktree · " + mission.paths.development));
     body.append(archive("需求与验收标准", markdown(mission.requirement + "\n\n" + mission.criteria)));
@@ -389,6 +406,11 @@
     if (screen === "list" && listSignature !== JSON.stringify(model.missions)) renderList();
     if (screen === "detail" && !body.querySelector("details[open]") &&
       model.missions.find((item) => item.id === detailId)?.updatedAt > detailUpdatedAt) await openDetail(detailId);
+    if (screen === "review") {
+      const pending = model.missions.find((item) => item.id === detailId)?.review;
+      if (!pending || pending.id !== detailReviewId) await openPermissions();
+      return;
+    }
     if (screen === "permissions" && listSignature !== JSON.stringify([pendingReviews(), model.toolApprovals])
       && !body.querySelector("details[open]")) renderPermissions();
   }
