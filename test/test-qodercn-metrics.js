@@ -184,7 +184,7 @@ async function testGetQodercnRoleCardMetrics() {
     assert(ok.usageWindows[0].detail.includes("1580 / 总量 2100"), "balance tooltip keeps combined Credit detail");
     eq(ok.usageWindows[1].key, "ctx", "second window is ctx");
     eq(ok.usageWindows[1].usedPercent, 40, "transcript: context used 40%");
-    eq(ok.sources.quota, "qodercn-agent-sdk", "account quota source tagged");
+    eq(ok.sources.quota, "fetchUsageInfo", "account quota source tagged");
     eq(ok.sources.usage, "transcript", "transcript: source tagged");
 
     const noSession = await mod.getQodercnRoleCardMetrics(null, { projectsDir: tempDir, fetchUsageInfo });
@@ -200,12 +200,12 @@ async function testGetQodercnRoleCardMetrics() {
       projectsDir: tempDir,
       fetchUsageInfo: async () => { throw new Error("unavailable"); },
     });
-    eq(failed.usageWindows.length, 2, "SDK failure keeps balance and ctx windows");
-    eq(failed.usageWindows[0].key, "balance", "SDK failure keeps balance visible");
-    eq(failed.usageWindows[0].usedPercent, null, "SDK failure does not invent balance");
-    eq(failed.usageWindows[1].usedPercent, 40, "SDK failure preserves context used percent");
-    eq(failed.sources.quota, "unavailable", "SDK failure is labeled");
-    eq(failed.sources.quotaError, "Error", "SDK failure exposes safe error type");
+    eq(failed.usageWindows.length, 2, "Quota query failure keeps balance and ctx windows");
+    eq(failed.usageWindows[0].key, "balance", "Quota query failure keeps balance visible");
+    eq(failed.usageWindows[0].usedPercent, null, "Quota query failure does not invent balance");
+    eq(failed.usageWindows[1].usedPercent, 40, "Quota query failure preserves context used percent");
+    eq(failed.sources.quota, "unavailable", "Quota query failure is labeled");
+    eq(failed.sources.quotaError, "Error", "Quota query failure exposes safe error type");
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
