@@ -176,6 +176,33 @@ function withFileSnapshot(toolName, getFilePath, input, executeFn) {
   });
 }
 
+function missionPath(requested) {
+  const workspace = process.env.PERMISSION_MISSION_TREE;
+  if (!workspace) return requested;
+  const root = fs.realpathSync(workspace);
+  const target = path.resolve(getContext().workingDirectory, requested);
+  function check(file) {
+    const relative = path.relative(root, file);
+    if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative) ||
+        relative.split(path.sep).some((part) => part.toLowerCase() === ".git")) {
+      throw new Error("Mission 操作须位于当前 worktree 内");
+    }
+  }
+  check(target);
+  let parent = target;
+  while (true) {
+    try {
+      fs.lstatSync(parent);
+      break;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      parent = path.dirname(parent);
+    }
+  }
+  check(fs.realpathSync(parent));
+  return target;
+}
+
 // ── 工具注册 ────────────────────────────────────────────────
 
 // 1. Bash
@@ -190,7 +217,9 @@ server.tool(
   },
   async ({ command, cwd, description, timeout }) => {
     const ctx = getContext();
-    const effectiveCwd = cwd || ctx.workingDirectory || undefined;
+    const effectiveCwd = process.env.PERMISSION_MISSION_TREE
+      ? missionPath(cwd || ctx.workingDirectory)
+      : cwd || ctx.workingDirectory || undefined;
     const effectiveTimeout = timeout || 120_000;
     // 用 spawn 替代 execSync：保留子进程引用，宿主被终止 / 超时时能杀掉
     // 整棵进程树（execSync 只杀 sh 自己，命令再启动的子孙会被 init 收养继续跑）
@@ -248,6 +277,7 @@ server.tool(
     replace_all: z.boolean().optional().describe("是否替换所有匹配"),
   },
   async ({ file_path, old_string, new_string, replace_all }) => {
+    file_path = missionPath(file_path);
     return withFileSnapshot("Edit", (i) => i.file_path, { file_path, old_string, new_string, ...(replace_all ? { replace_all: true } : {}) }, () => {
       const content = fs.readFileSync(file_path, "utf-8");
       let updated;
@@ -275,6 +305,7 @@ server.tool(
     content: z.string().describe("要写入的内容"),
   },
   async ({ file_path, content }) => {
+    file_path = missionPath(file_path);
     return withFileSnapshot("Write", (i) => i.file_path, { file_path, content: content.slice(0, 500) + (content.length > 500 ? "..." : "") }, () => {
       const dir = path.dirname(file_path);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -398,6 +429,7 @@ server.tool(
     edit_mode: z.string().optional().describe("编辑模式: replace/insert/delete"),
   },
   async ({ notebook_path, cell_number, new_source, cell_type, edit_mode }) => {
+    notebook_path = missionPath(notebook_path);
     return withFileSnapshot("NotebookEdit", (i) => i.notebook_path, { notebook_path, cell_number, edit_mode }, () => {
       const content = JSON.parse(fs.readFileSync(notebook_path, "utf-8"));
       const mode = edit_mode || "replace";
@@ -478,6 +510,52 @@ server.tool(
     });
   }
 );
+
+function missionRequest(tool, input) {
+  const body = JSON.stringify({ tool, input });
+  return new Promise((resolve) => {
+    const req = http.request({
+      hostname: SERVER_HOST,
+      port: Number(PORT),
+      method: "POST",
+      path: "/api/missions/mcp",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+        "x-mission-run": process.env.PERMISSION_MISSION_RUN,
+        ...internalAuthHeaders(),
+      },
+    }, (res) => {
+      let response = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => { response += chunk; });
+      res.on("end", () => resolve({
+        content: [{ type: "text", text: response }],
+        ...(res.statusCode >= 400 && { isError: true }),
+      }));
+      res.on("error", (error) => resolve({ isError: true, content: [{ type: "text", text: error.message }] }));
+    });
+    req.on("error", (error) => resolve({ isError: true, content: [{ type: "text", text: error.message }] }));
+    req.setTimeout(35_000, () => req.destroy(new Error("Mission 回报超时")));
+    req.end(body);
+  });
+}
+
+if (process.env.PERMISSION_MISSION_RUN) {
+  server.tool("MissionGet", "获取本次调用所属 Mission 的需求、阶段、产物和允许的操作", {
+    missionId: z.string().optional(),
+  }, (input) => missionRequest("MissionGet", input));
+
+  server.tool("MissionUpdateStatus", "提交当前阶段结果，服务端核验后推进 Mission", {
+    requestId: z.string().min(1),
+    action: z.enum(["design", "development", "acceptance", "commit", "merge", "blocked"]),
+    summary: z.string().min(1),
+    markdown: z.string().optional(),
+    path: z.string().optional(),
+    tests: z.string().optional(),
+    decision: z.enum(["pass", "return"]).optional(),
+  }, (input) => missionRequest("MissionUpdateStatus", input));
+}
 
 // ── 启动 ──────────────────────────────────────────────────
 

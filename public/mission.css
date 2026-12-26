@@ -1,0 +1,96 @@
+.mission-shortcuts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.mission-shortcuts button { min-height: 38px; line-height: 1.3; }
+.mission-shortcuts-mobile { display: none; }
+@media (max-width: 1100px) {
+  .mission-shortcuts-mobile { display: flex; gap: 8px; padding: 6px 10px; justify-content: flex-end; }
+}
+.mission-badge {
+  display: inline-grid;
+  margin-left: 4px;
+  min-width: 1.4em;
+  min-height: 1.4em;
+  place-items: center;
+  border-radius: 20px;
+  background: var(--defualt-button);
+  color: white;
+  font-size: 11px;
+}
+.mission-badge[hidden], .mission-actions[hidden], .mission-code[hidden] { display: none; }
+
+.mission-dialog {
+  width: min(920px, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  margin: auto;
+  padding: 0;
+  color: var(--text);
+  background: var(--sidebar-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 24px 72px #25213b40;
+  overflow: auto;
+}
+.mission-dialog::backdrop { background: #26223b7a; }
+.mission-dialog-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 15px 20px;
+  background: var(--sidebar-bg);
+  border-bottom: 1px solid var(--border);
+}
+.mission-dialog-header h2 { font-size: 18px; overflow-wrap: anywhere; }
+.mission-body { padding: 16px 20px 24px; }
+.mission-body h3 { margin: 14px 0 8px; font-size: 15px; }
+.mission-error:not(:empty) {
+  margin: 10px 20px 0;
+  color: var(--error-text);
+  overflow-wrap: anywhere;
+}
+.mission-hint { color: var(--text); font-size: 13px; margin: 5px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.mission-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.mission-actions textarea { flex: 1 1 15rem; }
+.mission-form { display: grid; gap: 12px; max-width: 680px; }
+.mission-field { display: grid; gap: 5px; font-size: 14px; }
+.mission-dialog input, .mission-dialog textarea, .mission-dialog select {
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--sidebar-bg);
+  color: var(--text);
+  font: inherit;
+}
+.mission-dialog textarea { resize: vertical; }
+.mission-table-wrap { overflow: auto; }
+.mission-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.mission-table th, .mission-table td { padding: 10px 8px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+.mission-table th { font-size: 12px; }
+.mission-table td:first-child button { text-align: left; overflow-wrap: anywhere; }
+.mission-status { border-radius: 6px; padding: 3px 7px; display: inline-block; background: var(--chat-bg); white-space: nowrap; }
+.mission-archive { margin: 10px 0; padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
+.mission-archive summary { cursor: pointer; font-size: 14px; }
+.mission-archive[open] summary { margin-bottom: 8px; }
+.mission-markdown { padding: 10px; background: var(--chat-bg); overflow-wrap: anywhere; }
+.mission-markdown ul, .mission-markdown ol, .mission-events { padding-left: 24px; }
+.mission-markdown pre, .mission-code { overflow: auto; }
+.mission-code { margin: 8px 0; padding: 10px; background: var(--chat-bg); max-height: 55dvh; }
+.mission-events li { white-space: pre-wrap; overflow-wrap: anywhere; margin-bottom: 6px; }
+.mission-preview { margin: 6px 0; }
+.role-card .mission-role-count {
+  display: block;
+  color: var(--defualt-button);
+  background: transparent;
+  text-align: left;
+  border: 0;
+  margin: 3px 0;
+  padding: 3px 0;
+  font-size: 12px;
+  cursor: pointer;
+}

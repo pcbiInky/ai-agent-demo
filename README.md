@@ -7,7 +7,19 @@ node server.js            # 默认 http://127.0.0.1:3000，仅本机可访问
 PORT=8080 node server.js  # 换端口
 ```
 
-### Windows PowerShell
+### Mission 工作流试用
+
+使用 Node.js 22.13+、Git 2.38+，并安装项目依赖。运行 `npm start`，在右侧「角色状态」上方打开 **Mission Table**。
+
+1. 打开「工作流设置」，选择已登录可用的 SE、开发角色并保存。设计、开发、合并并发默认均为 1，恢复检查默认 30 秒。
+2. 发布 Mission，填写需求和验收标准，选择 Git 代码目录并加载目标分支。试用时可先在测试仓库创建一个本地目标分支，日常工作树切到其他分支。首次调度会创建专属会话，之后从 Mission 详情查看所有阶段记录。
+3. SE 提交方案后，在 **Permission Table** 预览并选择 Pass 或填意见打回。开发在独立 worktree 执行，SE 验收后由开发提交 feature 分支。需要确认的日常工具请求也可在 Permission Table 操作。
+4. 在最终验收查看方案、提交、代码差异与 worktree，再选择 Pass 或打回。Pass 后 SE 合入目标分支。合并成功后自动清理干净的受管工作树，详情会显示清理结果或重试入口。
+5. 验证任务恢复时，可在开发角色已经产生变更后结束测试用的 CLI 进程。原角色会在同一会话和 worktree 被重新调度，检查已有修改并继续或补报。角色卡的「已完成任务」可打开分阶段统计。
+
+使用 `node --test test/test-mission-workflow.js test/test-mission-http.js` 复验主链路、两次评审打回、漏报恢复、并发限制、Git 合并和清理。Mission 数据默认保存在 `role-system/data/missions.sqlite`，可用 `MISSION_DB_PATH` 指定其他位置。
+
+## Windows PowerShell
 
 安装 Node.js 和 Git for Windows，确保 `node`、`npm.cmd` 与 `git` 可以在 PowerShell 中调用。在项目目录执行：
 
@@ -60,7 +72,7 @@ HOST=0.0.0.0 ACCESS_TOKEN=你的令牌 node server.js   # 局域网直连
 ACCESS_TOKEN=你的令牌 node server.js                # 仍只听 127.0.0.1，由 nginx/Caddy 做 TLS 反代对外
 ```
 
-启动日志会打印访问地址 `http://<本机IP>:PORT/?token=…`，用该链接打开即写入 HttpOnly Cookie，后续 `fetch` 与 `EventSource` 自动带令牌（本机浏览器请用同一链接或 `http://127.0.0.1:PORT/?token=…`）。绑定非回环地址却未设置 `ACCESS_TOKEN` 时，每次启动随机生成一个（重启后变化，需重新复制链接）。permission-server / 工具结果回报走服务端自动生成的内部令牌 `PERMISSION_INTERNAL_TOKEN`，只对审批与回报这 5 条内部路由有效（`/api/permission-request`、`/api/permission-response`、`/api/tool-result`、`/api/mcp-send-message`、`/api/web-search`），读不到会话历史与文件快照；它们连接的目标地址由服务端按实际监听地址注入 `PERMISSION_SERVER_HOST`（通配监听回落 `127.0.0.1`），因此绑定具体网卡地址或 `::1` 也能正常回报。如需缓解 DNS 重绑定可设置 `ALLOWED_HOSTS`（逗号分隔的 Host 白名单，只收紧不放行；5 条内部路由在持正确内部令牌时豁免该校验，否则白名单会挡住 permission-server 的回报）。
+启动日志会打印访问地址 `http://<本机IP>:PORT/?token=…`，用该链接打开即写入 HttpOnly Cookie，后续 `fetch` 与 `EventSource` 自动带令牌（本机浏览器请用同一链接或 `http://127.0.0.1:PORT/?token=…`）。绑定非回环地址却未设置 `ACCESS_TOKEN` 时，每次启动随机生成一个（重启后变化，需重新复制链接）。permission-server / 工具结果回报走服务端自动生成的内部令牌 `PERMISSION_INTERNAL_TOKEN`，只对工具审批、回报及 Mission 内部 MCP 路由有效（`/api/permission-request`、`/api/permission-response`、`/api/tool-result`、`/api/mcp-send-message`、`/api/web-search`、`/api/missions/mcp`），读不到会话历史与文件快照；它们连接的目标地址由服务端按实际监听地址注入 `PERMISSION_SERVER_HOST`（通配监听回落 `127.0.0.1`），因此绑定具体网卡地址或 `::1` 也能正常回报。如需缓解 DNS 重绑定可设置 `ALLOWED_HOSTS`（逗号分隔的 Host 白名单，只收紧不放行；内部路由在持正确内部令牌时豁免该校验，否则白名单会挡住 permission-server 的回报）。
 
 反代部署要点：上游保持回环监听，代理侧关闭缓冲（`proxy_buffering off`）以支持 `/api/events` 的 SSE，并拉长 `proxy_read_timeout`；建议同时在代理层加一层认证，应用侧只有单令牌、无吊销手段。
 

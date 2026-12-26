@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>AI Chat Arena</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="mission.css">
   <script src="/vendor/marked.js"></script>
   <script src="/vendor/marked-highlight.js"></script>
   <script src="/vendor/purify.js"></script>
@@ -55,7 +56,12 @@
       </main>
       <button id="jump-to-latest-btn" title="跳到最新消息">有新消息</button>
 
-      <div id="perm-float-layer" class="hidden"></div>
+      <nav class="mission-shortcuts-mobile" aria-label="Mission 工作流">
+      <button data-mission-open class="btn-secondary" type="button">Mission Table</button>
+      <button data-permission-open class="btn-secondary" type="button">Permission Table <span class="mission-badge" data-permission-count hidden></span></button>
+    </nav>
+
+    <div id="perm-float-layer" class="hidden"></div>
 
       <footer id="input-area">
         <div id="mention-hints" class="hidden"></div>
@@ -69,6 +75,10 @@
     </section>
 
     <aside id="sidebar-right">
+      <nav class="panel mission-shortcuts" aria-label="Mission 工作流">
+        <button id="mission-table-open" data-mission-open class="btn-secondary" type="button">Mission Table</button>
+        <button id="permission-table-open" data-permission-open class="btn-secondary" type="button">Permission Table <span id="permission-table-count" data-permission-count class="mission-badge" hidden></span></button>
+      </nav>
       <div class="panel">
         <h3>角色状态</h3>
         <div id="character-statuses"></div>
@@ -153,6 +163,16 @@
     </div>
   </div>
 
+  <dialog id="mission-dialog" class="mission-dialog" aria-labelledby="mission-heading">
+    <header class="mission-dialog-header">
+      <h2 id="mission-heading">Mission Table</h2>
+      <button id="mission-close" class="btn-secondary" type="button">关闭</button>
+    </header>
+    <p id="mission-error" class="mission-error" role="alert"></p>
+    <div id="mission-body" class="mission-body"></div>
+  </dialog>
+
   <script src="app.js"></script>
+  <script src="mission.js"></script>
 </body>
 </html>
