@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>AI Chat Arena</title>
+  <script src="theme.js"></script>
   <link rel="stylesheet" href="style.css">
   <script src="/vendor/marked.js"></script>
   <script src="/vendor/marked-highlight.js"></script>
@@ -125,6 +126,7 @@
         </div>
         <button class="settings-tab active" data-settings-tab="roles" type="button">创建角色</button>
         <button class="settings-tab" data-settings-tab="skills" type="button">SKILL</button>
+        <button class="settings-tab" data-settings-tab="appearance" type="button">外观</button>
       </aside>
       <section class="settings-main">
         <div class="settings-main-header">
@@ -144,6 +146,16 @@
             <h4>Loaded Skills</h4>
             <div id="skill-list"></div>
           </div>
+        </div>
+        <div id="settings-appearance-panel" class="settings-appearance-panel hidden" data-settings-panel="appearance">
+          <div class="settings-field">
+            <label for="theme-select" class="settings-field-label">主题</label>
+            <select id="theme-select" name="theme" class="theme-select" data-theme-select>
+              <option value="light">浅色</option>
+              <option value="dark">深色</option>
+            </select>
+          </div>
+          <p class="settings-hint">选择界面主题，更改会立即生效并保存在当前浏览器中。</p>
         </div>
         <div class="modal-actions">
           <button id="settings-cancel-btn" class="btn-secondary">关闭</button>
