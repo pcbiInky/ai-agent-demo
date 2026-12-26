@@ -57,7 +57,17 @@
       <button id="jump-to-latest-btn" title="跳到最新消息">有新消息</button>
 
       <nav class="mission-shortcuts-mobile" aria-label="Mission 工作流">
-      <button data-mission-open class="btn-secondary" type="button">Mission Table</button>
+      <button data-mission-open class="btn-secondary mission-summary-card" type="button" aria-haspopup="dialog">
+        <span class="mission-summary-title">Mission Table</span>
+        <span class="mission-summary-progress" aria-hidden="true">
+          <span class="mission-summary-progress-fill" data-mission-progress-fill></span>
+        </span>
+        <span class="mission-summary-metrics">
+          <span class="mission-summary-metric mission-summary-active">进行中 <strong class="mission-summary-number" data-mission-count="active">—</strong></span>
+          <span class="mission-summary-metric mission-summary-done">已完成 <strong class="mission-summary-number" data-mission-count="done">—</strong></span>
+          <span class="mission-summary-metric mission-summary-total">总数 <strong class="mission-summary-number" data-mission-count="total">—</strong></span>
+        </span>
+      </button>
       <button data-permission-open class="btn-secondary" type="button">Permission Table <span class="mission-badge" data-permission-count hidden></span></button>
     </nav>
 
@@ -76,7 +86,17 @@
 
     <aside id="sidebar-right">
       <nav class="panel mission-shortcuts" aria-label="Mission 工作流">
-        <button id="mission-table-open" data-mission-open class="btn-secondary" type="button">Mission Table</button>
+        <button id="mission-table-open" data-mission-open class="btn-secondary mission-summary-card" type="button" aria-haspopup="dialog">
+          <span class="mission-summary-title">Mission Table</span>
+          <span class="mission-summary-progress" aria-hidden="true">
+            <span class="mission-summary-progress-fill" data-mission-progress-fill></span>
+          </span>
+          <span class="mission-summary-metrics">
+            <span class="mission-summary-metric mission-summary-active">进行中 <strong class="mission-summary-number" data-mission-count="active">—</strong></span>
+            <span class="mission-summary-metric mission-summary-done">已完成 <strong class="mission-summary-number" data-mission-count="done">—</strong></span>
+            <span class="mission-summary-metric mission-summary-total">总数 <strong class="mission-summary-number" data-mission-count="total">—</strong></span>
+          </span>
+        </button>
         <button id="permission-table-open" data-permission-open class="btn-secondary" type="button">Permission Table <span id="permission-table-count" data-permission-count class="mission-badge" hidden></span></button>
       </nav>
       <div class="panel">
