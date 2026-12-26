@@ -6,6 +6,12 @@
   const body = document.querySelector("#mission-body");
   const notice = document.querySelector("#mission-error");
   const permissionCounts = document.querySelectorAll("[data-permission-count]");
+  const missionCountNodes = {
+    active: document.querySelectorAll('[data-mission-count="active"]'),
+    done: document.querySelectorAll('[data-mission-count="done"]'),
+    total: document.querySelectorAll('[data-mission-count="total"]'),
+  };
+  const missionProgressFills = document.querySelectorAll("[data-mission-progress-fill]");
   const types = { design: "方案设计", development: "软件开发", acceptance: "SE 验收", commit: "提交", merge: "合并" };
   const model = { missions: [], counts: {}, toolApprovals: [], settings: {}, roles: [] };
   let screen = "";
@@ -71,10 +77,27 @@
     if (!dialog.open) dialog.showModal();
   }
 
+  function summarizeMissions(missions) {
+    const list = Array.isArray(missions) ? missions : [];
+    const total = list.length;
+    const done = list.filter((mission) => mission.execution === "done").length;
+    return { active: total - done, done, total };
+  }
+
+  function updateMissionSummary(missions) {
+    const summary = summarizeMissions(missions);
+    for (const [key, nodes] of Object.entries(missionCountNodes)) {
+      for (const node of nodes) node.textContent = String(summary[key]);
+    }
+    const progress = summary.total ? Math.round((summary.done / summary.total) * 10000) / 100 : 0;
+    for (const fill of missionProgressFills) fill.style.width = progress + "%";
+  }
+
   async function loadDashboard() {
     const data = await request("/api/missions");
     const before = JSON.stringify(model.counts);
     Object.assign(model, data);
+    updateMissionSummary(model.missions);
     const count = pendingReviews().length + model.toolApprovals.length;
     for (const badge of permissionCounts) {
       badge.hidden = !count;
