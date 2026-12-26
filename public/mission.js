@@ -52,8 +52,9 @@
     return element("div", { class: "mission-actions" }, ...children);
   }
 
-  function label(text, input) {
-    return element("label", { class: "mission-field" }, element("span", {}, text), input);
+  function label(text, input, className = "") {
+    return element("label", { class: className ? "mission-field " + className : "mission-field" },
+      element("span", {}, text), input);
   }
 
   function hint(text) { return element("p", { class: "mission-hint" }, text); }
@@ -273,7 +274,7 @@
         label("标题", titleInput),
         label("需求", requirementInput),
         label("验收标准", criteriaInput),
-        label("免人工评审", skipReviewInput),
+        label("免人工评审", skipReviewInput, "mission-field-inline"),
       );
       const options = element("div", { class: "mission-dependency-options" });
       for (const item of model.missions) {

@@ -186,6 +186,19 @@
   }
 }
 .mission-field { display: grid; gap: 5px; font-size: 14px; }
+.mission-field-inline {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  cursor: pointer;
+}
+.mission-field-inline input[type="checkbox"] {
+  width: auto;
+  padding: 0;
+  margin: 0;
+  flex: 0 0 auto;
+}
 .mission-dependency-options { display: grid; gap: 6px; }
 .mission-dependency-option { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .mission-dependency-option input { width: auto; }
