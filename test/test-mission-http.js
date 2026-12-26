@@ -25,12 +25,11 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   invoke.initMcpRegistrations = () => {};
   invoke.cleanupMcpRegistrations = () => {};
   const { serverInstance, closeServer } = require("../server");
-  let sessionId;
-  const extraSessionIds = new Set();
+  const sessionIds = new Set();
   t.after(() => {
     closeServer();
-    for (const id of [sessionId, ...extraSessionIds]) {
-      if (id) fs.rmSync(path.join(__dirname, "../chat-logs", id + ".json"), { force: true });
+    for (const sessionId of sessionIds) {
+      fs.rmSync(path.join(__dirname, "../chat-logs", sessionId + ".json"), { force: true });
     }
     fs.rmSync(temp, { recursive: true, force: true });
   });
@@ -45,6 +44,7 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   git(repo, ["add", "."]);
   git(repo, ["commit", "-m", "Fixture base"]);
   git(repo, ["branch", "target"]);
+  git(repo, ["branch", "dep-target"]);
 
   const base = "http://127.0.0.1:" + serverInstance.address().port;
   const request = (url, method = "GET", data) => fetch(base + url, {
@@ -67,15 +67,26 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   assert.equal((await request("/mission.js")).status, 200);
   assert.equal((await request("/mission.css")).status, 200);
   assert.equal((await request("/api/missions/mcp", "POST", { tool: "MissionGet" })).status, 403);
-  assert.deepEqual((await json("/api/missions/branches?directory=" + encodeURIComponent(repo))).names, ["main", "target"]);
+  assert.deepEqual((await json("/api/missions/branches?directory=" + encodeURIComponent(repo))).names, ["dep-target", "main", "target"]);
+  for (const [method, url, body] of [
+    ["GET", "/api/missions/drafts"],
+    ["POST", "/api/missions/drafts", { title: "blocked" }],
+    ["GET", "/api/missions/drafts/missing"],
+    ["PUT", "/api/missions/drafts/missing", { title: "blocked", version: 1 }],
+  ]) {
+    const response = await fetch(base + url, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      ...(body !== undefined && { body: JSON.stringify(body) }),
+    });
+    assert.equal(response.status, 401);
+    assert.ok((await response.json()).error);
+  }
+  assert.deepEqual(await json("/api/missions/drafts"), { drafts: [] });
+  const invalidDraft = await request("/api/missions/drafts", "POST", { title: "missing fields" });
+  assert.equal(invalidDraft.status, 400);
+  assert.ok((await invalidDraft.json()).error);
   await json("/api/missions/settings", "PUT", { architect: codex.id, developer: codex.id, interval: 5 });
-  const published = await json("/api/missions", "POST", {
-    title: "HTTP demo", requirement: "Change tracked.txt", criteria: "Target contains delivered",
-    directory: repo, branch: "target",
-  });
-  assert.equal(published.sessionId, null);
-  assert.deepEqual(published.dependencyIds, []);
-  assert.deepEqual(published.dependencies, []);
   const beforeInvalid = (await json("/api/missions")).missions.length;
   for (const dependencyIds of ["invalid", [""], [42], ["missing-mission"]]) {
     const response = await request("/api/missions", "POST", {
@@ -87,6 +98,289 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
     assert.match(body.error, /dependencyIds|前置 Mission/);
   }
   assert.equal((await json("/api/missions")).missions.length, beforeInvalid);
+  const dom = new JSDOM(shell, { runScripts: "outside-only", url: base });
+  t.after(() => dom.window.close());
+  dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; };
+  dom.window.fetch = (url, options) => fetch(new URL(url, base), {
+    ...options,
+    headers: { ...options?.headers, "x-access-token": process.env.ACCESS_TOKEN },
+  });
+  const baseDomFetch = dom.window.fetch;
+  const heldDraftRequests = new Map();
+  dom.window.fetch = (url, options) => {
+    const pathname = new URL(String(url), base).pathname;
+    const held = heldDraftRequests.get(pathname);
+    if (held && held.pending) {
+      held.pending = false;
+      held.started = true;
+      return held.promise.then(() => baseDomFetch(url, options));
+    }
+    return baseDomFetch(url, options);
+  };
+  function holdDraft(id) {
+    let release;
+    const promise = new Promise((resolve) => { release = resolve; });
+    const held = { promise, release, pending: true, started: false };
+    heldDraftRequests.set("/api/missions/drafts/" + encodeURIComponent(id), held);
+    return held;
+  }
+  dom.window.renderMarkdown = (text) => text;
+  dom.window.eval(await (await request("/mission.js")).text());
+  const document = dom.window.document;
+  async function buttonWith(label) {
+    for (let i = 0; i < 100; i++) {
+      const button = [...document.querySelectorAll("#mission-body button")].find((item) => item.textContent === label);
+      if (button) return button;
+      await delay(10);
+    }
+    assert.fail("Missing Mission UI control: " + label);
+  }
+  async function until(predicate, message = "Condition not met") {
+    for (let i = 0; i < 500; i++) {
+      const value = await predicate();
+      if (value) return value;
+      await delay(20);
+    }
+    assert.fail(message);
+  }
+  const field = (name) => document.querySelector(`#mission-body [name="${name}"]`);
+  document.querySelector("#mission-table-open").click();
+  await buttonWith("发布 Mission");
+  (await buttonWith("草稿")).click();
+  await until(() => document.querySelector("#mission-body").textContent.includes("暂无草稿"), "empty draft list");
+  (await buttonWith("返回 Mission Table")).click();
+  await buttonWith("发布 Mission");
+
+  const firstDraft = await json("/api/missions/drafts", "POST", {
+    title: "First draft", requirement: "first draft requirement", criteria: "", directory: repo, branch: "target",
+  });
+  assert.equal(firstDraft.version, 1);
+  assert.match(firstDraft.id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.equal(typeof firstDraft.createdAt, "number");
+  assert.equal(typeof firstDraft.updatedAt, "number");
+  assert.deepEqual(await json("/api/missions/drafts/" + firstDraft.id), firstDraft);
+  assert.equal((await request("/api/missions/drafts/missing")).status, 404);
+  const updatedFirst = await json("/api/missions/drafts/" + firstDraft.id, "PUT", {
+    title: "First draft", requirement: "first saved requirement", criteria: "", directory: repo, branch: "target",
+    version: 1,
+  });
+  assert.equal(updatedFirst.version, 2);
+  assert.equal(updatedFirst.requirement, "first saved requirement");
+  const staleDraft = await request("/api/missions/drafts/" + firstDraft.id, "PUT", {
+    title: "First draft", requirement: "stale", criteria: "", directory: repo, branch: "target", version: 1,
+  });
+  assert.equal(staleDraft.status, 409);
+  assert.match((await staleDraft.json()).error, /重新加载/);
+  const staleBranchDraft = await json("/api/missions/drafts", "POST", {
+    title: "Invalid branch draft", requirement: "fix branch", criteria: "ok", directory: repo, branch: "gone-branch",
+  });
+  await json("/api/missions/drafts", "POST", {
+    title: "", requirement: "untitled requirement", criteria: "", directory: "", branch: "",
+  });
+  const draftList = await json("/api/missions/drafts");
+  assert.equal(draftList.drafts.length, 3);
+  assert.deepEqual(Object.keys(draftList.drafts[0]).sort(), ["id", "title", "updatedAt"]);
+  assert.ok(draftList.drafts.some((draft) => draft.id === firstDraft.id && draft.title === "First draft"));
+
+  (await buttonWith("发布 Mission")).click();
+  await until(() => field("title"), "blank publish form");
+  field("title").value = "Second draft";
+  field("requirement").value = "second saved\n  line";
+  field("criteria").value = "";
+  field("directory").value = repo;
+  field("directory").dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  (await buttonWith("加载分支")).click();
+  await until(() => {
+    const branch = field("branch");
+    return branch.value === "main" && [...branch.options].some((option) => option.value === "target");
+  }, "branch list loaded for second draft");
+  (await buttonWith("保存草稿")).click();
+  await until(() => document.querySelector("#mission-body").textContent.includes("草稿已保存"), "draft saved notice");
+  const savedSecond = await until(async () => {
+    const { drafts } = await json("/api/missions/drafts");
+    const item = drafts.find((draft) => draft.title === "Second draft");
+    if (!item) return null;
+    const record = await json("/api/missions/drafts/" + item.id);
+    return record.version === 1 ? record : null;
+  }, "second draft created");
+  assert.equal(savedSecond.requirement, "second saved\n  line");
+  assert.equal(savedSecond.criteria, "");
+  assert.equal(savedSecond.directory, repo);
+  assert.equal(savedSecond.branch, "main");
+  field("requirement").value = "second saved\n  line\nmore";
+  (await buttonWith("保存草稿")).click();
+  const updatedSecond = await until(async () => {
+    const record = await json("/api/missions/drafts/" + savedSecond.id);
+    return record.version === 2 && record.requirement === "second saved\n  line\nmore" ? record : null;
+  }, "second draft updated");
+  assert.equal(updatedSecond.branch, "main");
+  assert.equal((await json("/api/missions/drafts")).drafts.filter((draft) => draft.title === "Second draft").length, 1);
+  (await buttonWith("返回")).click();
+  await buttonWith("草稿");
+
+  (await buttonWith("草稿")).click();
+  await buttonWith("First draft");
+  await buttonWith("Second draft");
+  await buttonWith("未命名草稿");
+  const holdFirst = holdDraft(firstDraft.id);
+  const holdSecond = holdDraft(savedSecond.id);
+  (await buttonWith("First draft")).click();
+  await until(() => holdFirst.started, "first draft detail request started");
+  (await buttonWith("Second draft")).click();
+  await until(() => holdSecond.started, "second draft detail request started");
+  holdFirst.release();
+  await delay(30);
+  assert.equal(document.querySelector("#mission-heading").textContent, "草稿");
+  assert.equal(field("title"), null);
+  assert.ok(document.querySelector("#mission-body").textContent.includes("Second draft"));
+  holdSecond.release();
+  await until(() => field("title")?.value === "Second draft", "latest selected draft opened after out-of-order responses");
+  assert.equal(field("requirement").value, "second saved\n  line\nmore");
+  assert.equal(field("branch")?.value, "main");
+  (await buttonWith("返回")).click();
+  await buttonWith("草稿");
+  (await buttonWith("草稿")).click();
+  await buttonWith("First draft");
+  await buttonWith("Second draft");
+  await buttonWith("未命名草稿");
+  (await buttonWith("First draft")).click();
+  await until(() => field("title")?.value === "First draft", "first draft form loaded");
+  assert.equal(field("requirement").value, "first saved requirement");
+  assert.equal(field("criteria").value, "");
+  assert.equal(field("directory").value, repo);
+  await until(() => {
+    const branch = field("branch");
+    return branch?.value === "target" && [...branch.options].some((option) => option.value === "main");
+  }, "first draft branch restored");
+  field("requirement").value = "edited but unsaved";
+  (await buttonWith("发布")).click();
+  await until(() => document.querySelector("#mission-error").textContent.length > 0, "publish validation error");
+  assert.equal(field("title").value, "First draft");
+  assert.equal(field("requirement").value, "edited but unsaved");
+  assert.equal(field("criteria").value, "");
+  assert.equal(field("directory").value, repo);
+  assert.equal(field("branch").value, "target");
+  const unchangedFirst = await json("/api/missions/drafts/" + firstDraft.id);
+  assert.equal(unchangedFirst.version, 2);
+  assert.equal(unchangedFirst.requirement, "first saved requirement");
+  assert.equal(unchangedFirst.criteria, "");
+  field("criteria").value = "after failure criteria";
+  (await buttonWith("保存草稿")).click();
+  const failedThenSaved = await until(async () => {
+    const record = await json("/api/missions/drafts/" + firstDraft.id);
+    return record.version === 3 && record.criteria === "after failure criteria" ? record : null;
+  }, "save after publish failure updated current draft");
+  assert.equal(failedThenSaved.requirement, "edited but unsaved");
+  assert.equal((await json("/api/missions/drafts")).drafts.filter((draft) => draft.title === "First draft").length, 1);
+  (await buttonWith("返回")).click();
+  await buttonWith("草稿");
+
+  (await buttonWith("草稿")).click();
+  await buttonWith("Invalid branch draft");
+  (await buttonWith("Invalid branch draft")).click();
+  await until(() => {
+    const branch = field("branch");
+    return branch && branch.value === "gone-branch" && [...branch.options].some((option) => option.value === "target");
+  }, "invalid draft branch preserved");
+  assert.ok(document.querySelector("#mission-body").textContent.includes("重新选择"));
+  field("branch").value = "target";
+  (await buttonWith("保存草稿")).click();
+  const fixedBranch = await until(async () => {
+    const record = await json("/api/missions/drafts/" + staleBranchDraft.id);
+    return record.version === 2 && record.branch === "target" ? record : null;
+  }, "invalid draft branch corrected");
+  assert.equal(fixedBranch.title, "Invalid branch draft");
+  (await buttonWith("返回")).click();
+  await buttonWith("草稿");
+
+  (await buttonWith("草稿")).click();
+  await buttonWith("First draft");
+  (await buttonWith("First draft")).click();
+  await until(() => field("title")?.value === "First draft", "first draft reloaded");
+  await until(() => field("branch")?.value === "target", "first draft branch reloaded");
+  field("title").value = "HTTP demo";
+  field("requirement").value = "Change tracked.txt";
+  field("criteria").value = "Target contains delivered";
+  (await buttonWith("发布")).click();
+  const published = await until(async () => {
+    const data = await json("/api/missions");
+    return data.missions.find((mission) => mission.title === "HTTP demo");
+  }, "published mission from draft");
+  const retainedDraft = await json("/api/missions/drafts/" + firstDraft.id);
+  assert.equal(retainedDraft.version, 3);
+  assert.equal(retainedDraft.title, "First draft");
+  assert.equal(retainedDraft.requirement, "edited but unsaved");
+  assert.equal(retainedDraft.criteria, "after failure criteria");
+  assert.equal(retainedDraft.branch, "target");
+  await until(() => document.querySelector("#mission-heading").textContent === "HTTP demo", "mission detail shown");
+  document.querySelector("#mission-table-open").click();
+  await buttonWith("草稿");
+  (await buttonWith("草稿")).click();
+  await buttonWith("First draft");
+  (await buttonWith("First draft")).click();
+  await until(() => field("title")?.value === "First draft", "draft still loadable after publish");
+  await until(() => field("branch")?.value === "target", "draft branch still loadable after publish");
+  assert.equal(published.skipHumanReview, false);
+  const route = "/api/missions/" + published.id;
+  async function waitMission(id, predicate) {
+    const missionRoute = "/api/missions/" + id;
+    for (let i = 0; i < 400; i++) {
+      const mission = await json(missionRoute);
+      if (mission.sessionId) sessionIds.add(mission.sessionId);
+      if (predicate(mission)) return mission;
+      if (mission.execution === "blocked") assert.fail(JSON.stringify(mission));
+      await delay(35);
+    }
+    assert.fail(JSON.stringify(await json(missionRoute)));
+  }
+  const wait = (predicate) => waitMission(published.id, predicate);
+  async function waitUntil(predicate, message, timeout = 8000) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      const result = await predicate();
+      if (result) return result;
+      await delay(25);
+    }
+    assert.fail(message);
+  }
+  for (const value of ["true", 1, null]) {
+    const invalidPublish = await request("/api/missions", "POST", {
+      title: "Invalid policy", requirement: "Change", criteria: "Done",
+      directory: repo, branch: "target", skipHumanReview: value,
+    });
+    assert.equal(invalidPublish.status, 400, "publish skipHumanReview=" + JSON.stringify(value));
+  }
+  for (const payload of [{}, { skipHumanReview: "false" }, { skipHumanReview: null }, { skipHumanReview: 0 }]) {
+    assert.equal((await request(route + "/review-policy", "PATCH", payload)).status, 400);
+  }
+  assert.equal((await request("/api/missions/missing/review-policy", "PATCH", { skipHumanReview: true })).status, 404);
+  const noToken = await fetch(base + route + "/review-policy", {
+    method: "PATCH", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ skipHumanReview: true }),
+  });
+  assert.equal(noToken.status, 401);
+  assert.ok(process.env.PERMISSION_INTERNAL_TOKEN);
+  const internalOnly = await fetch(base + route + "/review-policy", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", "x-internal-token": process.env.PERMISSION_INTERNAL_TOKEN },
+    body: JSON.stringify({ skipHumanReview: true }),
+  });
+  assert.equal(internalOnly.status, 401);
+  const unknownMcpTool = await fetch(base + "/api/missions/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-internal-token": process.env.PERMISSION_INTERNAL_TOKEN },
+    body: JSON.stringify({ tool: "MissionUpdateReviewPolicy", input: {} }),
+  });
+  assert.equal(unknownMcpTool.status, 400);
+  const design = await wait((mission) => mission.status === "待方案评审");
+  const samePolicy = await json(route + "/review-policy", "PATCH", { skipHumanReview: false });
+  assert.equal(samePolicy.skipHumanReview, false);
+  assert.equal(samePolicy.history.length, design.history.length);
+  assert.equal(samePolicy.updatedAt, design.updatedAt);
+  assert.equal(design.reviews.at(-1).markdown, "# Fixture plan");
+  assert.deepEqual(published.dependencyIds, []);
+  assert.deepEqual(published.dependencies, []);
   const gate = await json("/api/missions", "POST", {
     title: "Gate demo", requirement: "Blocked by HTTP demo", criteria: "Waits",
     directory: repo, branch: "target", dependencyIds: [published.id],
@@ -107,59 +401,19 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   assert.deepEqual(listedWaiting.dependencyIds, [published.id, gate.id]);
   assert.deepEqual(listedWaiting.dependencies.map((item) => item.id), [published.id, gate.id]);
   assert.ok(listedWaiting.dependencies.every((item) => ["id", "title", "status", "execution"].every((field) => field in item)));
-  const lastWaiting = await json("/api/missions", "POST", {
-    title: "Last waiting", requirement: "Released by HTTP demo", criteria: "Runs after dependency",
-    directory: repo, branch: "target", dependencyIds: [published.id],
-  });
-  const route = "/api/missions/" + published.id;
-  async function wait(predicate) {
-    for (let i = 0; i < 400; i++) {
-      const mission = await json(route);
-      if (mission.sessionId) sessionId = mission.sessionId;
-      if (predicate(mission)) return mission;
-      if (mission.execution === "blocked") assert.fail(JSON.stringify(mission));
-      await delay(35);
-    }
-    assert.fail(JSON.stringify(await json(route)));
-  }
-  const design = await wait((mission) => mission.status === "待方案评审");
-  assert.equal(design.reviews.at(-1).markdown, "# Fixture plan");
   const waitingDetail = await json("/api/missions/" + waiting.id);
   assert.equal(waitingDetail.dependencies[0].status, design.status);
   assert.equal(waitingDetail.dependencies[0].execution, design.execution);
   assert.equal(waitingDetail.dependencies[1].execution, "queued");
-  const dom = new JSDOM(shell, { runScripts: "outside-only", url: base });
-  t.after(() => dom.window.close());
-  dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
-  dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; };
-  dom.window.fetch = (url, options) => fetch(new URL(url, base), {
-    ...options,
-    headers: { ...options?.headers, "x-access-token": process.env.ACCESS_TOKEN },
+  const lastWaiting = await json("/api/missions", "POST", {
+    title: "Last waiting", requirement: "Released by HTTP demo", criteria: "Runs after dependency",
+    directory: repo, branch: "dep-target", dependencyIds: [published.id], skipHumanReview: true,
   });
-  dom.window.renderMarkdown = (text) => text;
-  dom.window.eval(await (await request("/mission.js")).text());
-  const document = dom.window.document;
-  async function buttonWith(label) {
-    for (let i = 0; i < 100; i++) {
-      const button = [...document.querySelectorAll("#mission-body button")].find((item) => item.textContent === label);
-      if (button) return button;
-      await delay(10);
-    }
-    assert.fail("Missing Mission UI control: " + label);
-  }
-  async function until(predicate, message) {
-    for (let i = 0; i < 500; i++) {
-      const value = predicate();
-      if (value) return value;
-      await delay(20);
-    }
-    assert.fail("Missing Mission UI state: " + message);
-  }
+  const rowFor = (title) => [...document.querySelectorAll("#mission-body tbody tr")]
+    .find((row) => row.querySelector("td button")?.textContent === title);
   document.querySelector("#mission-table-open").click();
   await until(() => [...document.querySelectorAll("#mission-body tbody tr")]
     .some((row) => row.querySelector("td button")?.textContent === "Waiting demo"), "mission list rows");
-  const rowFor = (title) => [...document.querySelectorAll("#mission-body tbody tr")]
-    .find((row) => row.querySelector("td button")?.textContent === title);
   assert.match(rowFor("Waiting demo").textContent, /等待前置 Mission/);
   assert.match(rowFor("Gate demo").textContent, /等待前置 Mission/);
   const statusSelect = document.querySelector('select[aria-label="筛选 Mission 状态"]');
@@ -249,19 +503,122 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   assert.ok(rowFor("Last waiting"));
   assert.ok(rowFor("HTTP demo"));
   assert.doesNotMatch(document.querySelector("#mission-body").textContent, /暂无 Mission/);
-  let lastState;
-  for (let i = 0; i < 400; i++) {
-    lastState = await json("/api/missions/" + lastWaiting.id);
-    if (lastState.sessionId) extraSessionIds.add(lastState.sessionId);
-    if (lastState.status === "待方案评审") break;
-    if (lastState.execution === "blocked") assert.fail(JSON.stringify(lastState));
-    await delay(35);
-  }
-  assert.ok(lastState.sessionId);
+  const lastState = await waitMission(lastWaiting.id, (mission) => mission.execution === "done");
+  assert.equal(lastState.status, "已完成");
   assert.equal(done.sessionId, design.sessionId);
   assert.match((await json("/api/sessions/" + done.sessionId)).session.title, /Mission.*HTTP demo/);
   const history = await json("/api/history?sessionId=" + done.sessionId);
   assert.ok(history.messages.some((message) => message.text?.includes("Fixture merge")));
   assert.equal(git(repo, ["show", "target:tracked.txt"]), "delivered\n");
-  assert.equal((await json("/api/missions")).counts[codex.id], 4);
+  assert.equal((await json("/api/missions")).counts[codex.id], 8);
+  assert.equal((await request(route + "/review-policy", "PATCH", { skipHumanReview: true })).status, 409);
+  git(repo, ["branch", "target2"]);
+
+  document.querySelector("#mission-table-open").click();
+  (await buttonWith("发布 Mission")).click();
+  const publishForm = await waitUntil(() => document.querySelector("#mission-body form"), "Publish form missing");
+  const policyCheckbox = publishForm.querySelector('input[name="skipHumanReview"]');
+  assert.ok(policyCheckbox);
+  assert.equal(policyCheckbox.type, "checkbox");
+  assert.equal(policyCheckbox.checked, false);
+  assert.match(publishForm.textContent, /免人工评审/);
+  publishForm.querySelector('[name="title"]').value = "DOM skip demo";
+  publishForm.querySelector('[name="requirement"]').value = "Change tracked.txt";
+  publishForm.querySelector('[name="criteria"]').value = "Target contains delivered";
+  publishForm.querySelector('[name="directory"]').value = repo;
+  (await buttonWith("加载分支")).click();
+  await waitUntil(() => [...publishForm.querySelectorAll('select[name="branch"] option')].some((option) => option.value === "target2"), "Target branch not loaded");
+  publishForm.querySelector('select[name="branch"]').value = "target2";
+  policyCheckbox.checked = true;
+  (await buttonWith("发布")).click();
+  let secondId;
+  await waitUntil(async () => {
+    const dashboard = await json("/api/missions");
+    secondId = dashboard.missions.find((mission) => mission.title === "DOM skip demo")?.id;
+    return Boolean(secondId);
+  }, "DOM-published mission missing");
+  const closedPolicy = await buttonWith("关闭免评审");
+  assert.match(document.querySelector("#mission-body").textContent, /免评审：已开启/);
+  assert.equal((await json("/api/missions/" + secondId)).skipHumanReview, true);
+  closedPolicy.click();
+  await buttonWith("开启免评审");
+  assert.match(document.querySelector("#mission-body").textContent, /免评审：已关闭/);
+  const pendingSecond = await waitMission(secondId, (mission) =>
+    mission.execution === "review" && mission.reviews.at(-1)?.decision === null);
+  const pendingSecondReviewId = pendingSecond.reviews.at(-1).id;
+  const dashboardWithTool = await json("/api/missions");
+  assert.equal(dashboardWithTool.missions.find((mission) => mission.id === secondId).review.id, pendingSecondReviewId);
+  const toolRequest = fetch(base + "/api/permission-request", {
+    method: "POST",
+    headers: { "x-access-token": process.env.ACCESS_TOKEN, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      toolName: "mcp__permission__WebSearch",
+      toolUseId: "mission-tool-approval-1",
+      input: { query: "mission tool approval" },
+      browserSessionId: pendingSecond.sessionId,
+      character: "Codex",
+      timestamp: Date.now(),
+    }),
+  }).then(async (response) => ({ status: response.status, body: await response.json() }))
+    .catch((error) => ({ error }));
+  await waitUntil(async () => {
+    const dashboard = await json("/api/missions");
+    return dashboard.toolApprovals.some((item) => item.requestId === "mission-tool-approval-1");
+  }, "Tool approval pending request missing");
+  document.querySelector("#permission-table-open").click();
+  await waitUntil(() => {
+    const text = document.querySelector("#mission-body").textContent;
+    return text.includes("DOM skip demo") && text.includes("工具审批") && text.includes("mission tool approval");
+  }, "Permission Table did not list mission review and tool approval");
+  const badgesWithTool = [...document.querySelectorAll("[data-permission-count]")];
+  assert.ok(badgesWithTool.length > 0);
+  for (const badge of badgesWithTool) {
+    assert.equal(badge.hidden, false);
+    assert.equal(badge.textContent, "2");
+  }
+  (await buttonWith("DOM skip demo")).click();
+  await buttonWith("Pass");
+  await json("/api/missions/" + secondId + "/review-policy", "PATCH", { skipHumanReview: true });
+  await waitUntil(() => {
+    const text = document.querySelector("#mission-body").textContent;
+    const badges = [...document.querySelectorAll("[data-permission-count]")];
+    return document.querySelector("#mission-heading").textContent === "Permission Table"
+      && text.includes("暂无待评审 Mission") && !text.includes("DOM skip demo")
+      && badges.every((badge) => badge.hidden === false && badge.textContent === "1");
+  }, "Open review page did not return to Permission Table after review disappeared", 9000);
+  (await buttonWith("允许")).click();
+  await waitUntil(() => {
+    const text = document.querySelector("#mission-body").textContent;
+    const badges = [...document.querySelectorAll("[data-permission-count]")];
+    return text.includes("暂无待评审 Mission") && text.includes("暂无待审批工具请求")
+      && badges.every((badge) => badge.hidden === true);
+  }, "Tool approval did not clear from Permission Table");
+  const toolResult = await toolRequest;
+  assert.equal(toolResult.status, 200);
+  assert.equal(toolResult.body.behavior, "allow");
+  const secondDone = await waitMission(secondId, (mission) => mission.cleanup === "已清理");
+  assert.equal(secondDone.status, "已完成");
+  assert.equal(secondDone.skipHumanReview, true);
+  assert.equal(secondDone.reviews.length, 2);
+  assert.ok(secondDone.reviews.every((review) => review.decision === "pass" && review.decisionSource === "automatic"));
+  assert.equal(git(repo, ["show", "target2:tracked.txt"]), "delivered\n");
+  const secondHistory = await json("/api/history?sessionId=" + secondDone.sessionId);
+  assert.ok(secondHistory.messages.some((message) => message.text?.includes("已关闭免评审")));
+  assert.ok(secondHistory.messages.some((message) => message.text?.includes("已开启免评审")));
+  assert.ok(secondHistory.messages.some((message) => message.text?.includes("免评审 · 自动通过")));
+  document.querySelector("#mission-table-open").click();
+  (await buttonWith("DOM skip demo")).click();
+  await waitUntil(() => {
+    const body = document.querySelector("#mission-body").textContent;
+    return document.querySelector("#mission-heading").textContent === "DOM skip demo"
+      && body.includes("免评审：已开启") && body.includes("免评审 · 自动通过");
+  }, "Completed mission detail did not show review policy or automatic decisions");
+  const policyButtons = [...document.querySelectorAll("#mission-body button")]
+    .filter((control) => ["开启免评审", "关闭免评审"].includes(control.textContent));
+  assert.equal(policyButtons.length, 0);
+  const finalDashboard = await json("/api/missions");
+  assert.equal(finalDashboard.toolApprovals.length, 0);
+  assert.equal(finalDashboard.missions.find((mission) => mission.id === secondId).review, null);
+  assert.equal(finalDashboard.missions.find((mission) => mission.id === secondId).skipHumanReview, true);
+  assert.equal(finalDashboard.counts[codex.id], 12);
 });
