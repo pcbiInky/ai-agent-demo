@@ -14,6 +14,9 @@
   let listSignature = "";
   let detailId = "";
   let detailUpdatedAt = 0;
+  let formIdentity = 0;
+  let draftListIdentity = 0;
+  let draftSelection = 0;
 
   function element(tag, attrs = {}, ...children) {
     const node = document.createElement(tag);
@@ -105,6 +108,7 @@
     filter.addEventListener("change", () => { statusFilter = filter.value; renderList(); });
     body.replaceChildren(bar(
       button("发布 Mission", () => showForm(null), "primary"),
+      button("草稿", openDrafts),
       button("工作流设置", showSettings),
       filter,
       roleFilter ? button(roleName(roleFilter) + " · 清除筛选", () => { roleFilter = ""; renderList(); }) : null,
@@ -184,38 +188,212 @@
     });
   }
 
-  function showForm(mission) {
+  async function openDrafts() {
+    const listIdentity = ++draftListIdentity;
+    show("drafts", "草稿");
+    body.append(hint("载入中…"));
+    let data;
+    try {
+      data = await request("/api/missions/drafts");
+    } catch (error) {
+      if (screen !== "drafts" || !dialog.open || listIdentity !== draftListIdentity) return;
+      body.replaceChildren(bar(button("返回 Mission Table", () => openList())));
+      notice.textContent = error.message;
+      return;
+    }
+    if (screen !== "drafts" || !dialog.open || listIdentity !== draftListIdentity) return;
+    renderDrafts(data.drafts || [], listIdentity);
+  }
+
+  function renderDrafts(drafts, listIdentity) {
+    body.replaceChildren(bar(
+      button("发布 Mission", () => showForm(null), "primary"),
+      button("返回 Mission Table", () => openList()),
+    ));
+    if (!drafts.length) {
+      body.append(hint("暂无草稿"));
+      return;
+    }
+    for (const draft of drafts) {
+      const title = draft.title?.trim() ? draft.title : "未命名草稿";
+      body.append(element("div", { class: "mission-draft" },
+        button(title, async () => {
+          const selection = ++draftSelection;
+          let record;
+          try {
+            record = await request("/api/missions/drafts/" + encodeURIComponent(draft.id));
+          } catch (error) {
+            if (screen === "drafts" && dialog.open && listIdentity === draftListIdentity && selection === draftSelection) throw error;
+            return;
+          }
+          if (screen !== "drafts" || !dialog.open || listIdentity !== draftListIdentity || selection !== draftSelection) return;
+          showForm(null, record);
+        }),
+        hint(new Date(draft.updatedAt).toLocaleString()),
+      ));
+    }
+  }
+
+  function showForm(mission, draft = null) {
     show("form", mission ? "修改 Mission 目标" : "发布 Mission");
+    const identity = ++formIdentity;
+    let branchRequest = 0;
     const form = element("form", { class: "mission-form" });
+    if (!mission) form.noValidate = true;
+    let titleInput = null;
+    let requirementInput = null;
+    let criteriaInput = null;
     if (!mission) {
+      titleInput = element("input", { name: "title", required: "", maxlength: "150" });
+      requirementInput = element("textarea", { name: "requirement", required: "", rows: "4" });
+      criteriaInput = element("textarea", { name: "criteria", required: "", rows: "3" });
+      titleInput.value = draft?.title ?? "";
+      requirementInput.value = draft?.requirement ?? "";
+      criteriaInput.value = draft?.criteria ?? "";
       form.append(
-        label("标题", element("input", { name: "title", required: "", maxlength: "150" })),
-        label("需求", element("textarea", { name: "requirement", required: "", rows: "4" })),
-        label("验收标准", element("textarea", { name: "criteria", required: "", rows: "3" })),
+        label("标题", titleInput),
+        label("需求", requirementInput),
+        label("验收标准", criteriaInput),
       );
     }
-    const directory = element("input", { name: "directory", required: "", value: mission?.repo.directory || "", placeholder: "/path/to/repository" });
+    const directory = element("input", { name: "directory", required: "", placeholder: "/path/to/repository" });
+    directory.value = mission ? mission.repo.directory : draft?.directory ?? "";
     const branch = element("select", { name: "branch", required: "" });
-    function resetBranch() { branch.replaceChildren(element("option", { value: "" }, "先加载目标分支")); }
-    resetBranch();
-    const browse = button("浏览", () => openWorkspaceDirectoryPicker(directory, notice, browse));
-    const load = button("加载分支", async () => {
+    const branchHint = hint("");
+    branchHint.hidden = true;
+    const savedBranch = mission ? mission.repo.branch : draft?.branch ?? "";
+    function setBranchPrompt(text) {
+      branchHint.textContent = text;
+      branchHint.hidden = !text;
+    }
+    function resetBranch() {
+      branch.replaceChildren(element("option", { value: "" }, "先加载目标分支"));
+      branch.value = "";
+    }
+    function showBranch(value) {
+      branch.replaceChildren(
+        element("option", { value: "" }, "请选择目标分支"),
+        ...(value ? [element("option", { value }, value)] : []),
+      );
+      branch.value = value || "";
+    }
+    if (mission || draft) showBranch(savedBranch);
+    else resetBranch();
+    async function loadBranches(preferred, restoring) {
       const requested = directory.value;
-      const data = await request("/api/missions/branches?directory=" + encodeURIComponent(requested));
-      if (directory.value !== requested) return;
-      branch.replaceChildren(element("option", { value: "" }, "请选择目标分支"), ...data.names.map((name) => element("option", { value: name }, name)));
-      branch.value = data.names.includes(mission?.repo.branch) ? mission.repo.branch : data.current;
+      const sequence = ++branchRequest;
+      const current = () => identity === formIdentity && sequence === branchRequest && directory.value === requested;
+      setBranchPrompt("");
+      try {
+        const data = await request("/api/missions/branches?directory=" + encodeURIComponent(requested));
+        if (!current()) return;
+        const names = data.names || [];
+        branch.replaceChildren(
+          element("option", { value: "" }, "请选择目标分支"),
+          ...names.map((name) => element("option", { value: name }, name)),
+        );
+        if (restoring) {
+          if (preferred && names.includes(preferred)) {
+            branch.value = preferred;
+          } else if (preferred) {
+            branch.append(element("option", { value: preferred }, preferred));
+            branch.value = preferred;
+            const message = "目标分支不存在，请重新选择";
+            setBranchPrompt(message);
+            notice.textContent = message;
+          } else {
+            branch.value = "";
+          }
+        } else {
+          branch.value = names.includes(preferred) ? preferred : (data.current || "");
+        }
+      } catch (error) {
+        if (!current()) return;
+        if (restoring) showBranch(preferred);
+        setBranchPrompt("无法加载目标分支，请重新选择");
+        notice.textContent = error.message;
+      }
+    }
+    const browse = button("浏览", () => openWorkspaceDirectoryPicker(directory, notice, browse));
+    const load = button("加载分支", () => loadBranches(branch.value, Boolean(branch.value)));
+    directory.addEventListener("input", () => {
+      branchRequest++;
+      setBranchPrompt("");
+      resetBranch();
     });
-    directory.addEventListener("input", resetBranch);
-    form.append(label("目标代码目录", directory), bar(browse, load), label("目标分支", branch));
-    submit(form, mission ? "保存目标" : "发布", async (data) => {
-      const item = mission
-        ? await request(missionUrl(mission.id) + "/target", "PATCH", data)
-        : await request("/api/missions", "POST", data);
-      await openDetail(item.id);
+    form.append(label("目标代码目录", directory), bar(browse, load), label("目标分支", branch), branchHint);
+    const saveDraft = mission ? null : element("button", { class: "btn-secondary", type: "button" }, "保存草稿");
+    const publish = element("button", { class: "btn-primary", type: "submit" }, mission ? "保存目标" : "发布");
+    const savedHint = mission ? null : hint("");
+    if (savedHint) savedHint.hidden = true;
+    let busy = false;
+    let draftId = draft ? draft.id : null;
+    let draftVersion = draft ? draft.version : null;
+    function setBusy(value) {
+      busy = value;
+      if (saveDraft) saveDraft.disabled = value;
+      publish.disabled = value;
+    }
+    function fields() {
+      return {
+        title: titleInput.value,
+        requirement: requirementInput.value,
+        criteria: criteriaInput.value,
+        directory: directory.value,
+        branch: branch.value,
+      };
+    }
+    if (saveDraft) {
+      saveDraft.addEventListener("click", async () => {
+        if (busy) return;
+        notice.textContent = "";
+        savedHint.textContent = "";
+        savedHint.hidden = true;
+        setBusy(true);
+        try {
+          const payload = fields();
+          const record = draftId
+            ? await request("/api/missions/drafts/" + encodeURIComponent(draftId), "PUT", { ...payload, version: draftVersion })
+            : await request("/api/missions/drafts", "POST", payload);
+          draftId = record.id;
+          draftVersion = record.version;
+          if (identity === formIdentity && screen === "form") {
+            savedHint.textContent = "草稿已保存";
+            savedHint.hidden = false;
+          }
+        } catch (error) {
+          if (identity === formIdentity) notice.textContent = error.message;
+        } finally {
+          setBusy(false);
+        }
+      });
+    }
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (busy) return;
+      notice.textContent = "";
+      setBusy(true);
+      try {
+        if (mission) {
+          const item = await request(missionUrl(mission.id) + "/target", "PATCH", {
+            directory: directory.value,
+            branch: branch.value,
+          });
+          await openDetail(item.id);
+        } else {
+          const item = await request("/api/missions", "POST", fields());
+          await openDetail(item.id);
+        }
+      } catch (error) {
+        if (identity === formIdentity) notice.textContent = error.message;
+      } finally {
+        setBusy(false);
+      }
     });
+    form.append(bar(...(saveDraft ? [saveDraft] : []), publish, button("返回", () => openList())));
+    if (savedHint) form.append(savedHint);
     body.append(form);
-    if (mission) load.click();
+    if ((mission || draft) && directory.value) loadBranches(savedBranch, true);
   }
 
   function archive(title, content) {

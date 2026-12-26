@@ -6,8 +6,17 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 const { setTimeout: delay } = require("node:timers/promises");
+const { DatabaseSync } = require("node:sqlite");
 const { createMissionWorkflow } = require("../lib/mission-workflow");
 const { git, commit } = require("../lib/mission-git");
+
+function throwsStatus(fn, status, pattern) {
+  assert.throws(fn, (error) => {
+    assert.equal(error.status, status);
+    if (pattern) assert.match(error.message, pattern);
+    return true;
+  });
+}
 
 function fixture(t, runRole) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mission-workflow-test-"));
@@ -174,4 +183,186 @@ test("claim honors concurrency and avoids duplicate invocation during repeated s
   running[1].release();
   await waitFor(fix, second.id, (mission) => mission.status === "待方案评审");
   await delay(0);
+});
+
+test("drafts initialize empty and legacy databases without configured workflow roles", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mission-draft-storage-"));
+  const emptyStorage = path.join(tmp, "empty.sqlite");
+  const legacyStorage = path.join(tmp, "legacy.sqlite");
+  let workflow;
+  let legacyWorkflow;
+  t.after(() => {
+    workflow?.close();
+    legacyWorkflow?.close();
+    fs.rmSync(tmp, { force: true, recursive: true });
+  });
+  let opened = 0;
+  let events = 0;
+  let runs = 0;
+  workflow = createMissionWorkflow({
+    storage: emptyStorage,
+    getRole: () => undefined,
+    openSession: () => { opened++; },
+    postEvent: () => { events++; },
+    runRole: async () => { runs++; return {}; },
+  });
+  assert.deepEqual(workflow.listDrafts(), []);
+  const created = workflow.createDraft({
+    title: "", requirement: "多行\n  保留空白  ", criteria: "", directory: "", branch: "",
+  });
+  assert.equal(created.version, 1);
+  assert.match(created.id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.deepEqual(workflow.listDrafts(), [{ id: created.id, title: "", updatedAt: created.updatedAt }]);
+  assert.equal(opened, 0);
+  assert.equal(events, 0);
+  assert.equal(runs, 0);
+  workflow.close();
+  workflow = null;
+
+  const legacy = new DatabaseSync(legacyStorage);
+  legacy.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE mission (id TEXT PRIMARY KEY, session_id TEXT UNIQUE, version INTEGER NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE mission_setting (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL);
+  `);
+  const oldMission = {
+    id: "old-mission", sessionId: null, version: 0, title: "旧任务", requirement: "旧需求", criteria: "旧标准",
+    repo: { root: tmp, commonDir: tmp, directory: tmp, subdir: "", branch: "main", ref: "refs/heads/main", base: "base" },
+    roles: { architect: "se", developer: "dev" }, active: null, history: [], outbox: [], reviews: [], completions: [],
+    acceptanceTrees: [], contexts: {}, createdAt: 1, updatedAt: 2, stage: "design", status: "待设计",
+    execution: "paused", attempts: 0, nextAt: 0, error: null,
+    paths: { design: "d", development: "dev", integration: "i", feature: "f" },
+  };
+  legacy.prepare("INSERT INTO mission VALUES (?, ?, ?, ?)").run(oldMission.id, null, 0, JSON.stringify(oldMission));
+  legacy.close();
+
+  let legacyOpened = 0;
+  let legacyRuns = 0;
+  legacyWorkflow = createMissionWorkflow({
+    storage: legacyStorage,
+    getRole: () => undefined,
+    openSession: () => { legacyOpened++; },
+    postEvent: () => {},
+    runRole: async () => { legacyRuns++; return {}; },
+  });
+  const before = legacyWorkflow.dashboard();
+  assert.equal(before.missions.length, 1);
+  assert.equal(legacyWorkflow.get(oldMission.id).title, "旧任务");
+  const legacyDraft = legacyWorkflow.createDraft({
+    title: "旧库草稿", requirement: "第一行\n第二行", criteria: "", directory: "", branch: "",
+  });
+  assert.equal(legacyWorkflow.getDraft(legacyDraft.id).requirement, "第一行\n第二行");
+  assert.equal(legacyWorkflow.listDrafts().length, 1);
+  assert.deepEqual(legacyWorkflow.dashboard(), before);
+  assert.equal(legacyOpened, 0);
+  assert.equal(legacyRuns, 0);
+});
+
+test("drafts persist multiple same-name snapshots, reload, and reject conflicts and invalid input", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mission-draft-test-"));
+  const storage = path.join(tmp, "drafts.sqlite");
+  let workflow;
+  t.after(() => {
+    workflow?.close();
+    fs.rmSync(tmp, { force: true, recursive: true });
+  });
+  function setup() {
+    return createMissionWorkflow({
+      storage,
+      getRole: () => undefined,
+      openSession: () => { throw new Error("draft must not open sessions"); },
+      postEvent: () => { throw new Error("draft must not post events"); },
+      runRole: async () => { throw new Error("draft must not schedule roles"); },
+    });
+  }
+  workflow = setup();
+  const snapshotA = {
+    title: "同名草稿", requirement: "  第一行\n第二行  \n", criteria: "", directory: "", branch: "",
+  };
+  const a = workflow.createDraft(snapshotA);
+  const b = workflow.createDraft({
+    title: "同名草稿", requirement: "B 草稿\n", criteria: "  验收  ", directory: "/tmp/repo", branch: "topic",
+  });
+  assert.equal(a.version, 1);
+  assert.equal(b.version, 1);
+  assert.notEqual(a.id, b.id);
+  assert.equal(a.title, snapshotA.title);
+  assert.equal(a.requirement, snapshotA.requirement);
+  assert.equal(a.criteria, "");
+  assert.equal(a.directory, "");
+  assert.equal(a.branch, "");
+  assert.deepEqual(workflow.getDraft(a.id), a);
+  assert.equal(workflow.getDraft(b.id).requirement, "B 草稿\n");
+  assert.equal(workflow.getDraft(b.id).criteria, "  验收  ");
+
+  await delay(5);
+  const updatedA = workflow.updateDraft(a.id, {
+    ...snapshotA, title: "同名草稿", requirement: "  更新\n第三行  ", version: 1,
+  });
+  assert.equal(updatedA.version, 2);
+  assert.equal(updatedA.createdAt, a.createdAt);
+  assert.ok(updatedA.updatedAt >= a.updatedAt);
+  assert.equal(updatedA.requirement, "  更新\n第三行  ");
+  assert.equal(updatedA.branch, "");
+  const list = workflow.listDrafts();
+  assert.equal(list.length, 2);
+  assert.equal(list[0].id, updatedA.id);
+  assert.equal(list[1].id, b.id);
+  assert.equal(list[0].title, "同名草稿");
+
+  throwsStatus(() => workflow.updateDraft(a.id, { ...snapshotA, version: 1 }), 409, /重新加载/);
+  assert.equal(workflow.getDraft(a.id).version, 2);
+  throwsStatus(() => workflow.getDraft("missing-draft"), 404);
+  throwsStatus(() => workflow.updateDraft("missing-draft", { ...snapshotA, version: 1 }), 404);
+
+  const invalidInputs = [
+    null, [], {},
+    { ...snapshotA, title: 1 },
+    { ...snapshotA, title: "a".repeat(151) },
+    { ...snapshotA, requirement: "a".repeat(12_001) },
+    { ...snapshotA, criteria: "a".repeat(12_001) },
+    { ...snapshotA, directory: "a".repeat(3_001) },
+    { ...snapshotA, branch: "a".repeat(3_001) },
+    { title: "缺少字段" },
+  ];
+  for (const input of invalidInputs) throwsStatus(() => workflow.createDraft(input), 400);
+  throwsStatus(() => workflow.updateDraft(a.id, { ...snapshotA, version: 0 }), 400);
+  throwsStatus(() => workflow.updateDraft(a.id, { ...snapshotA }), 400);
+  throwsStatus(() => workflow.updateDraft(a.id, null), 400);
+  assert.equal(workflow.getDraft(a.id).version, 2);
+
+  workflow.close();
+  workflow = setup();
+  const reloaded = workflow.getDraft(a.id);
+  assert.equal(reloaded.id, updatedA.id);
+  assert.equal(reloaded.version, 2);
+  assert.equal(reloaded.requirement, "  更新\n第三行  ");
+  assert.equal(reloaded.branch, "");
+  assert.equal(workflow.getDraft(b.id).title, "同名草稿");
+  assert.deepEqual(workflow.listDrafts().map((draft) => draft.id), [updatedA.id, b.id]);
+});
+
+test("draft operations leave formal missions, settings and scheduling untouched", (t) => {
+  let runs = 0;
+  const fix = fixture(t, async () => { runs++; throw new Error("draft must not dispatch roles"); });
+  const workflow = fix.workflow();
+  const missionBefore = workflow.get(fix.mission.id);
+  const dashboardBefore = workflow.dashboard();
+  const settingsBefore = workflow.settings();
+  const draft = workflow.createDraft({
+    title: "草稿", requirement: "草稿需求", criteria: "", directory: fix.repository, branch: "delivery",
+  });
+  assert.equal(workflow.listDrafts().length, 1);
+  assert.equal(workflow.getDraft(draft.id).requirement, "草稿需求");
+  const updated = workflow.updateDraft(draft.id, {
+    title: "草稿已改", requirement: "草稿需求\n第二行", criteria: "验收", directory: fix.repository, branch: "",
+    version: 1,
+  });
+  assert.equal(updated.version, 2);
+  assert.deepEqual(workflow.dashboard(), dashboardBefore);
+  assert.deepEqual(workflow.settings(), settingsBefore);
+  assert.deepEqual(workflow.get(fix.mission.id), missionBefore);
+  assert.equal(fix.opened.size, 0);
+  assert.equal(fix.events.length, 0);
+  assert.equal(runs, 0);
 });
