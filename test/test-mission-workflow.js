@@ -529,6 +529,14 @@ test("drafts persist multiple same-name snapshots, reload, and reject conflicts 
   assert.equal(reloaded.branch, "");
   assert.equal(workflow.getDraft(b.id).title, "同名草稿");
   assert.deepEqual(workflow.listDrafts().map((draft) => draft.id), [updatedA.id, b.id]);
+  assert.equal(workflow.deleteDraft(b.id), true);
+  throwsStatus(() => workflow.getDraft(b.id), 404);
+  assert.equal(workflow.deleteDraft(b.id), false);
+  assert.deepEqual(workflow.listDrafts().map((draft) => draft.id), [updatedA.id]);
+  workflow.close();
+  workflow = setup();
+  throwsStatus(() => workflow.getDraft(b.id), 404);
+  assert.deepEqual(workflow.listDrafts().map((draft) => draft.id), [updatedA.id]);
 });
 
 test("draft operations leave formal missions, settings and scheduling untouched", (t) => {
@@ -548,6 +556,9 @@ test("draft operations leave formal missions, settings and scheduling untouched"
     version: 1,
   });
   assert.equal(updated.version, 2);
+  assert.equal(workflow.deleteDraft(draft.id), true);
+  assert.equal(workflow.deleteDraft(draft.id), false);
+  assert.deepEqual(workflow.listDrafts(), []);
   assert.deepEqual(workflow.dashboard(), dashboardBefore);
   assert.deepEqual(workflow.settings(), settingsBefore);
   assert.deepEqual(workflow.get(fix.mission.id), missionBefore);

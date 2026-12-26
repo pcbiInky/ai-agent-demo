@@ -20,10 +20,10 @@
   let listSignature = "";
   let detailId = "";
   let detailReviewId = "";
+  let detailRequest = 0;
   let detailUpdatedAt = 0;
   let detailDependencies = "";
   let formIdentity = 0;
-  let draftListIdentity = 0;
   let draftSelection = 0;
 
   function element(tag, attrs = {}, ...children) {
@@ -82,6 +82,10 @@
       method,
       ...(payload !== undefined && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }),
     });
+    if (response.status === 204) {
+      if (response.ok === false) throw new Error("操作失败");
+      return null;
+    }
     const content = response.headers.get("content-type")?.includes("application/json")
       ? await response.json() : await response.text();
     if (!response.ok) throw new Error(content.error || String(content) || "操作失败");
@@ -152,7 +156,6 @@
     filter.addEventListener("change", () => { statusFilter = filter.value; renderList(); });
     body.replaceChildren(bar(
       button("发布 Mission", () => showForm(null), "primary"),
-      button("草稿", openDrafts),
       button("工作流设置", showSettings),
       filter,
       roleFilter ? button(roleName(roleFilter) + " · 清除筛选", () => { roleFilter = ""; renderList(); }) : null,
@@ -235,50 +238,16 @@
     });
   }
 
-  async function openDrafts() {
-    const listIdentity = ++draftListIdentity;
-    show("drafts", "草稿");
-    body.append(hint("载入中…"));
-    let data;
-    try {
-      data = await request("/api/missions/drafts");
-    } catch (error) {
-      if (screen !== "drafts" || !dialog.open || listIdentity !== draftListIdentity) return;
-      body.replaceChildren(bar(button("返回 Mission Table", () => openList())));
-      notice.textContent = error.message;
-      return;
-    }
-    if (screen !== "drafts" || !dialog.open || listIdentity !== draftListIdentity) return;
-    renderDrafts(data.drafts || [], listIdentity);
+  function draftTitle(draft) {
+    return draft.title?.trim() ? draft.title : "未命名草稿";
   }
 
-  function renderDrafts(drafts, listIdentity) {
-    body.replaceChildren(bar(
-      button("发布 Mission", () => showForm(null), "primary"),
-      button("返回 Mission Table", () => openList()),
-    ));
-    if (!drafts.length) {
-      body.append(hint("暂无草稿"));
-      return;
-    }
-    for (const draft of drafts) {
-      const title = draft.title?.trim() ? draft.title : "未命名草稿";
-      body.append(element("div", { class: "mission-draft" },
-        button(title, async () => {
-          const selection = ++draftSelection;
-          let record;
-          try {
-            record = await request("/api/missions/drafts/" + encodeURIComponent(draft.id));
-          } catch (error) {
-            if (screen === "drafts" && dialog.open && listIdentity === draftListIdentity && selection === draftSelection) throw error;
-            return;
-          }
-          if (screen !== "drafts" || !dialog.open || listIdentity !== draftListIdentity || selection !== draftSelection) return;
-          showForm(null, record);
-        }),
-        hint(new Date(draft.updatedAt).toLocaleString()),
-      ));
-    }
+  function sortDrafts(drafts) {
+    return [...drafts].sort((a, b) => {
+      const updated = (b.updatedAt || 0) - (a.updatedAt || 0);
+      if (updated) return updated;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
   }
 
   function showForm(mission, draft = null) {
@@ -291,6 +260,7 @@
     let titleInput = null;
     let requirementInput = null;
     let criteriaInput = null;
+    const dependencyInputs = [];
     if (!mission) {
       skipReviewInput = element("input", { name: "skipHumanReview", type: "checkbox" });
       titleInput = element("input", { name: "title", required: "", maxlength: "150" });
@@ -307,8 +277,10 @@
       );
       const options = element("div", { class: "mission-dependency-options" });
       for (const item of model.missions) {
+        const checkbox = element("input", { type: "checkbox", name: "dependencyIds", value: item.id });
+        dependencyInputs.push(checkbox);
         options.append(element("label", { class: "mission-dependency-option" },
-          element("input", { type: "checkbox", name: "dependencyIds", value: item.id }),
+          checkbox,
           element("span", {}, item.title + " · " + item.branch + " · " + displayStatus(item))));
       }
       if (!options.childElementCount) options.append(hint("暂无可选 Mission"));
@@ -341,7 +313,7 @@
     async function loadBranches(preferred, restoring) {
       const requested = directory.value;
       const sequence = ++branchRequest;
-      const current = () => identity === formIdentity && sequence === branchRequest && directory.value === requested;
+      const current = () => identity === formIdentity && screen === "form" && dialog.open && sequence === branchRequest && directory.value === requested;
       setBranchPrompt("");
       try {
         const data = await request("/api/missions/branches?directory=" + encodeURIComponent(requested));
@@ -386,14 +358,201 @@
     const publish = element("button", { class: "btn-primary", type: "submit" }, mission ? "保存目标" : "发布");
     const savedHint = mission ? null : hint("");
     if (savedHint) savedHint.hidden = true;
-    let busy = false;
+    let writing = false;
     let draftId = draft ? draft.id : null;
     let draftVersion = draft ? draft.version : null;
-    function setBusy(value) {
-      busy = value;
-      if (saveDraft) saveDraft.disabled = value;
-      publish.disabled = value;
+    let activeDetailLoad = null;
+    const detailLoadWaiters = new Set();
+    let draftItems = [];
+    let draftListState = mission ? "ready" : "loading";
+    let draftListError = "";
+    let draftListMutation = 0;
+    const draftUpserts = new Map();
+    const draftDeletes = new Set();
+    let draftPanel = null;
+    let draftList = null;
+    const isActive = () => identity === formIdentity && screen === "form" && dialog.open;
+
+    function syncControls() {
+      if (saveDraft) saveDraft.disabled = writing;
+      publish.disabled = writing;
+      if (draftPanel) {
+        for (const control of draftPanel.querySelectorAll(".mission-draft-delete")) control.disabled = writing;
+      }
     }
+
+    function notifyDetailLoadChange() {
+      const waiters = [...detailLoadWaiters];
+      detailLoadWaiters.clear();
+      for (const resolve of waiters) resolve();
+    }
+
+    async function waitForDetailLoad() {
+      while (activeDetailLoad) {
+        const pending = activeDetailLoad;
+        let finish;
+        const changed = new Promise((resolve) => {
+          finish = () => {
+            detailLoadWaiters.delete(finish);
+            resolve();
+          };
+          detailLoadWaiters.add(finish);
+        });
+        try {
+          await Promise.race([pending.catch(() => {}), changed]);
+        } finally {
+          detailLoadWaiters.delete(finish);
+        }
+      }
+    }
+
+    function renderDraftList() {
+      if (!draftList) return;
+      draftList.replaceChildren();
+      if (draftListState === "loading") {
+        draftList.append(hint("草稿加载中…"));
+      } else if (draftListState === "error") {
+        draftList.append(hint("草稿读取失败：" + draftListError));
+      }
+      if (!draftItems.length) {
+        if (draftListState === "ready") draftList.append(hint("暂无草稿"));
+        return;
+      }
+      for (const item of draftItems) {
+        const title = draftTitle(item);
+        const open = element("button", { type: "button", class: "btn-secondary mission-draft-title" }, title);
+        open.addEventListener("click", () => { selectDraft(item); });
+        const remove = element("button", {
+          type: "button", class: "btn-secondary mission-draft-delete", "aria-label": "删除草稿 " + title,
+        }, "×");
+        remove.disabled = writing;
+        remove.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          removeDraft(item);
+        });
+        draftList.append(element("div", { class: "mission-draft-item" },
+          element("div", { class: "mission-draft-row" }, open, remove),
+          hint(new Date(item.updatedAt).toLocaleString()),
+        ));
+      }
+    }
+
+    async function loadDrafts() {
+      draftListState = "loading";
+      draftListError = "";
+      renderDraftList();
+      const mutation = draftListMutation;
+      let data;
+      try {
+        data = await request("/api/missions/drafts");
+      } catch (error) {
+        if (!isActive()) return;
+        draftListState = "error";
+        draftListError = error.message;
+        renderDraftList();
+        return;
+      }
+      if (!isActive()) return;
+      const serverDrafts = Array.isArray(data.drafts) ? data.drafts : [];
+      if (mutation === draftListMutation) {
+        draftUpserts.clear();
+        draftDeletes.clear();
+        draftItems = sortDrafts(serverDrafts);
+      } else {
+        const merged = new Map(serverDrafts.map((draft) => [draft.id, draft]));
+        for (const id of draftDeletes) merged.delete(id);
+        for (const [id, item] of draftUpserts) merged.set(id, item);
+        draftItems = sortDrafts([...merged.values()]);
+      }
+      draftListState = "ready";
+      renderDraftList();
+    }
+
+    function applyDraft(record) {
+      draftId = record.id;
+      draftVersion = record.version;
+      titleInput.value = record.title ?? "";
+      requirementInput.value = record.requirement ?? "";
+      criteriaInput.value = record.criteria ?? "";
+      directory.value = record.directory ?? "";
+      if (skipReviewInput) skipReviewInput.checked = false;
+      for (const input of dependencyInputs) input.checked = false;
+      branchRequest++;
+      setBranchPrompt("");
+      showBranch(record.branch ?? "");
+      savedHint.textContent = "";
+      savedHint.hidden = true;
+      if (directory.value) loadBranches(record.branch ?? "", true);
+    }
+
+    function selectDraft(item) {
+      if (!isActive() || (writing && !activeDetailLoad)) return;
+      notice.textContent = "";
+      const selection = ++draftSelection;
+      const task = (async () => {
+        let record;
+        try {
+          record = await request("/api/missions/drafts/" + encodeURIComponent(item.id));
+        } catch (error) {
+          if (isActive() && selection === draftSelection) notice.textContent = error.message;
+          return;
+        }
+        if (!isActive() || selection !== draftSelection) return;
+        applyDraft(record);
+      })();
+      activeDetailLoad = task;
+      notifyDetailLoadChange();
+      task.finally(() => {
+        if (activeDetailLoad === task) {
+          activeDetailLoad = null;
+          notifyDetailLoadChange();
+        }
+      }).catch(() => {});
+    }
+
+    function upsertDraft(record) {
+      const item = {
+        id: record.id,
+        title: typeof record.title === "string" ? record.title : "",
+        updatedAt: record.updatedAt,
+      };
+      draftItems = sortDrafts([...draftItems.filter((entry) => entry.id !== item.id), item]);
+      draftUpserts.set(item.id, item);
+      draftDeletes.delete(item.id);
+      draftListMutation++;
+      renderDraftList();
+    }
+
+    async function removeDraft(item) {
+      if (writing || !isActive()) return;
+      notice.textContent = "";
+      writing = true;
+      syncControls();
+      try {
+        await waitForDetailLoad();
+        if (!isActive()) return;
+        await request("/api/missions/drafts/" + encodeURIComponent(item.id), "DELETE");
+        if (!isActive()) return;
+        draftItems = draftItems.filter((entry) => entry.id !== item.id);
+        draftUpserts.delete(item.id);
+        draftDeletes.add(item.id);
+        draftListMutation++;
+        if (draftId === item.id) {
+          draftId = null;
+          draftVersion = null;
+          savedHint.textContent = "";
+          savedHint.hidden = true;
+        }
+        renderDraftList();
+      } catch (error) {
+        if (isActive()) notice.textContent = error.message;
+      } finally {
+        writing = false;
+        if (isActive()) syncControls();
+      }
+    }
+
     function fields() {
       return {
         title: titleInput.value,
@@ -406,58 +565,76 @@
     }
     if (saveDraft) {
       saveDraft.addEventListener("click", async () => {
-        if (busy) return;
+        if (writing || !isActive()) return;
         notice.textContent = "";
         savedHint.textContent = "";
         savedHint.hidden = true;
-        setBusy(true);
+        writing = true;
+        syncControls();
         try {
+          await waitForDetailLoad();
+          if (!isActive()) return;
           const payload = fields();
           const record = draftId
             ? await request("/api/missions/drafts/" + encodeURIComponent(draftId), "PUT", { ...payload, version: draftVersion })
             : await request("/api/missions/drafts", "POST", payload);
+          if (!isActive()) return;
           draftId = record.id;
           draftVersion = record.version;
-          if (identity === formIdentity && screen === "form") {
-            savedHint.textContent = "草稿已保存";
-            savedHint.hidden = false;
-          }
+          savedHint.textContent = "草稿已保存";
+          savedHint.hidden = false;
+          upsertDraft(record);
         } catch (error) {
-          if (identity === formIdentity) notice.textContent = error.message;
+          if (isActive()) notice.textContent = error.message;
         } finally {
-          setBusy(false);
+          writing = false;
+          if (isActive()) syncControls();
         }
       });
     }
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      if (busy) return;
+      if (writing || !isActive()) return;
       notice.textContent = "";
-      setBusy(true);
+      writing = true;
+      syncControls();
       try {
+        await waitForDetailLoad();
+        if (!isActive()) return;
         if (mission) {
           const item = await request(missionUrl(mission.id) + "/target", "PATCH", {
             directory: directory.value,
             branch: branch.value,
           });
+          if (!isActive()) return;
           await openDetail(item.id);
         } else {
           const item = await request("/api/missions", "POST", {
             ...fields(),
             dependencyIds: new FormData(form).getAll("dependencyIds"),
           });
+          if (!isActive()) return;
           await openDetail(item.id);
         }
       } catch (error) {
-        if (identity === formIdentity) notice.textContent = error.message;
+        if (isActive()) notice.textContent = error.message;
       } finally {
-        setBusy(false);
+        writing = false;
+        if (isActive()) syncControls();
       }
     });
-    form.append(bar(...(saveDraft ? [saveDraft] : []), publish, button("返回", () => openList())));
-    if (savedHint) form.append(savedHint);
-    body.append(form);
+    form.append(bar(publish, button("返回", () => openList())));
+    if (mission) {
+      body.append(form);
+      if (directory.value) loadBranches(savedBranch, true);
+      return;
+    }
+    draftList = element("div", { class: "mission-draft-list" });
+    draftPanel = element("aside", { class: "mission-draft-panel", "aria-label": "草稿" },
+      saveDraft, savedHint, draftList);
+    body.append(element("div", { class: "mission-publish-layout" }, form, draftPanel));
     if ((mission || draft) && directory.value) loadBranches(savedBranch, true);
+    loadDrafts();
   }
 
   function archive(title, content) {
@@ -542,11 +719,22 @@
   }
 
   async function openDetail(id, reviewId) {
-    show(reviewId ? "review" : "detail", reviewId ? "Permission Table" : "Mission 详情");
+    const targetScreen = reviewId ? "review" : "detail";
+    const targetReviewId = reviewId || "";
+    const requestIdentity = ++detailRequest;
+    show(targetScreen, reviewId ? "Permission Table" : "Mission 详情");
     detailId = id;
-    detailReviewId = reviewId || "";
-    const mission = await request(missionUrl(id));
-    if (!dialog.open || detailId !== id || screen !== (reviewId ? "review" : "detail")) return;
+    detailReviewId = targetReviewId;
+    const isCurrentDetail = () => dialog.open && screen === targetScreen && detailId === id
+      && detailReviewId === targetReviewId && detailRequest === requestIdentity;
+    let mission;
+    try {
+      mission = await request(missionUrl(id));
+    } catch (error) {
+      if (isCurrentDetail()) notice.textContent = error.message;
+      return;
+    }
+    if (!isCurrentDetail()) return;
     detailUpdatedAt = mission.updatedAt;
     detailDependencies = JSON.stringify(mission.dependencies || []);
     heading.textContent = mission.title;

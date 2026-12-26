@@ -24,6 +24,54 @@ function jsonResponse(payload) {
   };
 }
 
+function deferredResponse() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function createPublishHarness(handler) {
+  const state = { requests: [], intervalCallbacks: [] };
+  const dom = new JSDOM(html, {
+    runScripts: "outside-only",
+    url: "http://localhost/",
+    beforeParse(window) {
+      window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+      window.HTMLDialogElement.prototype.close = function () { this.open = false; };
+      window.setInterval = (callback) => {
+        state.intervalCallbacks.push(callback);
+        return state.intervalCallbacks.length;
+      };
+      window.clearInterval = () => {};
+      window.renderCharStatuses = () => {};
+      window.renderMarkdown = (text) => text;
+      window.fetch = async (url, options) => {
+        const target = String(url);
+        const method = String(options?.method || "GET").toUpperCase();
+        state.requests.push({ url: target, method, body: options?.body });
+        return handler(target, method, options, state);
+      };
+    },
+  });
+  dom.window.eval(missionJs);
+  const document = dom.window.document;
+  const button = async (label) => {
+    let found = null;
+    await waitFor(() => {
+      found = [...document.querySelectorAll("#mission-body button")].find((item) => item.textContent === label);
+      return Boolean(found);
+    }, "未找到按钮：" + label);
+    return found;
+  };
+  const field = (name) => document.querySelector(`#mission-body [name="${name}"]`);
+  const panelText = () => document.querySelector("#mission-body .mission-draft-panel")?.textContent || "";
+  return { dom, window: dom.window, document, state, button, field, panelText, close() { dom.window.close(); } };
+}
+
 function waitFor(predicate, message) {
   return new Promise((resolve, reject) => {
     const deadline = Date.now() + 1500;
@@ -306,4 +354,236 @@ test("两个入口打开默认列表，筛选不改变摘要，弹窗关闭时�
   harness.state.currentMission = new Error("offline");
   await harness.poll();
   harness.assertBoth(updatedExpected);
+});
+
+test("发布页保存等待最新草稿详情加载完成，不被旧请求阻塞", async (t) => {
+  const list = deferredResponse();
+  const detailA = deferredResponse();
+  const detailB = deferredResponse();
+  const puts = [];
+  const harness = createPublishHarness((target, method, options) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse({ missions: [], counts: {}, toolApprovals: [] });
+    if (pathname === "/api/roles") return jsonResponse({ roles: [] });
+    if (pathname === "/api/missions/drafts" && method === "GET") return list.promise;
+    if (pathname === "/api/missions/drafts/draft-a" && method === "GET") return detailA.promise;
+    if (pathname === "/api/missions/drafts/draft-b" && method === "GET") return detailB.promise;
+    if (pathname.startsWith("/api/missions/drafts/") && method === "PUT") {
+      const body = JSON.parse(options.body);
+      puts.push({ pathname, body });
+      return jsonResponse({ ...body, id: "draft-b", version: 2, createdAt: 1, updatedAt: 200 });
+    }
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("发布 Mission")).click();
+  list.resolve(jsonResponse({ drafts: [
+    { id: "draft-a", title: "Draft A", updatedAt: 10 },
+    { id: "draft-b", title: "Draft B", updatedAt: 20 },
+  ] }));
+  (await harness.button("Draft A")).click();
+  await waitFor(() => harness.state.requests.some((item) => item.url.endsWith("/api/missions/drafts/draft-a")), "A 请求未开始");
+  (await harness.button("保存草稿")).click();
+  const save = await harness.button("保存草稿");
+  assert.equal(save.disabled, true);
+  (await harness.button("Draft B")).click();
+  detailB.resolve(jsonResponse({
+    id: "draft-b", version: 1, title: "Draft B", requirement: "B requirement", criteria: "",
+    directory: "", branch: "", createdAt: 1, updatedAt: 20,
+  }));
+  await waitFor(() => harness.field("title")?.value === "Draft B", "B 未回填");
+  await waitFor(() => puts.length === 1, "保存未在最新草稿加载完成后执行");
+  assert.equal(puts[0].pathname, "/api/missions/drafts/draft-b");
+  assert.equal(puts[0].body.title, "Draft B");
+  assert.equal(puts[0].body.requirement, "B requirement");
+  assert.equal(puts[0].body.version, 1);
+  await waitFor(() => harness.panelText().includes("草稿已保存") && !save.disabled, "保存完成后按钮未恢复");
+  detailA.resolve(jsonResponse({
+    id: "draft-a", version: 1, title: "Draft A", requirement: "A requirement", criteria: "",
+    directory: "", branch: "", createdAt: 1, updatedAt: 10,
+  }));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(harness.field("title").value, "Draft B");
+  assert.equal(harness.field("requirement").value, "B requirement");
+});
+
+test("侧栏首次加载失败时保留已保存草稿并显示读取失败", async (t) => {
+  const list = deferredResponse();
+  const harness = createPublishHarness((target, method, options) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse({ missions: [], counts: {}, toolApprovals: [] });
+    if (pathname === "/api/roles") return jsonResponse({ roles: [] });
+    if (pathname === "/api/missions/drafts" && method === "GET") return list.promise;
+    if (pathname === "/api/missions/drafts" && method === "POST") {
+      const body = JSON.parse(options.body);
+      return jsonResponse({ ...body, id: "draft-saved", version: 1, createdAt: 1, updatedAt: 100 });
+    }
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("发布 Mission")).click();
+  assert.match(harness.panelText(), /草稿加载中/);
+  harness.field("title").value = "Saved during load";
+  (await harness.button("保存草稿")).click();
+  await waitFor(() => harness.panelText().includes("草稿已保存") && harness.panelText().includes("Saved during load"), "保存条目未显示");
+  assert.ok(harness.panelText().includes("草稿加载中"));
+  list.reject(new Error("list down"));
+  await waitFor(() => harness.panelText().includes("草稿读取失败：list down"), "列表失败提示未显示");
+  assert.ok([...harness.document.querySelectorAll("#mission-body .mission-draft-title")]
+    .some((item) => item.textContent === "Saved during load"));
+  assert.ok(!harness.panelText().includes("暂无草稿"));
+});
+
+test("发布请求返回前关闭弹窗不会重新打开详情", async (t) => {
+  const publish = deferredResponse();
+  const harness = createPublishHarness((target, method) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse({ missions: [], counts: {}, toolApprovals: [] });
+    if (pathname === "/api/roles") return jsonResponse({ roles: [] });
+    if (pathname === "/api/missions/drafts" && method === "GET") return jsonResponse({ drafts: [] });
+    if (pathname === "/api/missions" && method === "POST") return publish.promise;
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("发布 Mission")).click();
+  await waitFor(() => harness.field("title"), "发布表单未打开");
+  harness.field("title").value = "Closed publish";
+  harness.field("requirement").value = "req";
+  harness.field("criteria").value = "criteria";
+  (await harness.button("发布")).click();
+  await waitFor(() => harness.state.requests.some((item) => item.method === "POST"
+    && new URL(item.url, "http://localhost/").pathname === "/api/missions"), "发布请求未发送");
+  harness.document.querySelector("#mission-close").click();
+  assert.equal(harness.document.querySelector("#mission-dialog").open, false);
+  publish.resolve(jsonResponse({ id: "mission-new", title: "Closed publish" }));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(harness.document.querySelector("#mission-dialog").open, false);
+  assert.equal(harness.document.querySelector("#mission-heading").textContent, "发布 Mission");
+  assert.ok(!harness.state.requests.some((item) => item.url.endsWith("/api/missions/mission-new")));
+});
+
+test("发布成功但详情读取失败时在当前详情视图显示错误", async (t) => {
+  const detail = deferredResponse();
+  const harness = createPublishHarness((target, method) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse({ missions: [], counts: {}, toolApprovals: [] });
+    if (pathname === "/api/roles") return jsonResponse({ roles: [] });
+    if (pathname === "/api/missions/drafts" && method === "GET") return jsonResponse({ drafts: [] });
+    if (pathname === "/api/missions" && method === "POST") return jsonResponse({ id: "mission-fail", title: "Fail detail" });
+    if (pathname === "/api/missions/mission-fail" && method === "GET") return detail.promise;
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("发布 Mission")).click();
+  await waitFor(() => harness.field("title"), "发布表单未打开");
+  harness.field("title").value = "Fail detail";
+  harness.field("requirement").value = "req";
+  harness.field("criteria").value = "criteria";
+  (await harness.button("发布")).click();
+  await waitFor(() => harness.state.requests.some((item) => item.url.endsWith("/api/missions/mission-fail")), "详情请求未开始");
+  assert.equal(harness.document.querySelector("#mission-heading").textContent, "Mission 详情");
+  detail.reject(new Error("detail down"));
+  await waitFor(() => harness.document.querySelector("#mission-error").textContent.includes("detail down"), "详情失败提示未显示");
+  assert.equal(harness.document.querySelector("#mission-heading").textContent, "Mission 详情");
+  assert.equal(harness.document.querySelector("#mission-dialog").open, true);
+});
+
+test("详情读取失败前离开视图时忽略旧错误", async (t) => {
+  const detail = deferredResponse();
+  const harness = createPublishHarness((target, method) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse({ missions: [], counts: {}, toolApprovals: [] });
+    if (pathname === "/api/roles") return jsonResponse({ roles: [] });
+    if (pathname === "/api/missions/drafts" && method === "GET") return jsonResponse({ drafts: [] });
+    if (pathname === "/api/missions" && method === "POST") return jsonResponse({ id: "mission-fail", title: "Fail detail" });
+    if (pathname === "/api/missions/mission-fail" && method === "GET") return detail.promise;
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("发布 Mission")).click();
+  await waitFor(() => harness.field("title"), "发布表单未打开");
+  harness.field("title").value = "Fail detail";
+  harness.field("requirement").value = "req";
+  harness.field("criteria").value = "criteria";
+  (await harness.button("发布")).click();
+  await waitFor(() => harness.state.requests.some((item) => item.url.endsWith("/api/missions/mission-fail")), "详情请求未开始");
+  harness.document.querySelector("#mission-close").click();
+  assert.equal(harness.document.querySelector("#mission-dialog").open, false);
+  detail.reject(new Error("detail down"));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(harness.document.querySelector("#mission-dialog").open, false);
+  assert.ok(!harness.document.querySelector("#mission-error").textContent.includes("detail down"));
+});
+
+function createDetailReorderHarness() {
+  const pendingDetails = [];
+  const listMission = {
+    id: "m-same", title: "Old title", status: "已完成", execution: "done", review: null, error: null,
+    directory: "/tmp/repo", branch: "main", sessionId: "sess-m-same", completions: [], dependencies: [],
+  };
+  const detailRecord = (title, requirement) => ({
+    id: "m-same", title, requirement, criteria: "ok", status: "已完成", execution: "done",
+    sessionId: "sess-m-same", repo: { directory: "/tmp/repo", branch: "main" },
+    skipHumanReview: false, dependencies: [], dependencyIds: [], history: [], reviews: [], completions: [],
+    updatedAt: title === "New title" ? 2 : 1,
+  });
+  const harness = createPublishHarness((target, method) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") {
+      return jsonResponse({ missions: [listMission], counts: {}, toolApprovals: [] });
+    }
+    if (pathname === "/api/roles") return jsonResponse({ roles: [] });
+    if (pathname === "/api/missions/m-same" && method === "GET") {
+      const pending = deferredResponse();
+      pendingDetails.push(pending);
+      return pending.promise;
+    }
+    return jsonResponse({});
+  });
+  return { harness, pendingDetails, detailRecord };
+}
+
+test("关闭后重开同一 Mission，旧详情成功响应不会覆盖或重复渲染", async (t) => {
+  const { harness, pendingDetails, detailRecord } = createDetailReorderHarness();
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("Old title")).click();
+  await waitFor(() => pendingDetails.length === 1, "第一次详情请求未开始");
+  harness.document.querySelector("#mission-close").click();
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("Old title")).click();
+  await waitFor(() => pendingDetails.length === 2, "第二次详情请求未开始");
+  pendingDetails[1].resolve(jsonResponse(detailRecord("New title", "New requirement")));
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "New title", "第二次详情未渲染");
+  pendingDetails[0].resolve(jsonResponse(detailRecord("Old title", "Old requirement")));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(harness.document.querySelector("#mission-heading").textContent, "New title");
+  assert.ok(harness.document.querySelector("#mission-body").textContent.includes("New requirement"));
+  assert.ok(!harness.document.querySelector("#mission-body").textContent.includes("Old requirement"));
+  assert.equal([...harness.document.querySelectorAll("#mission-body button")]
+    .filter((item) => item.textContent === "返回 Mission Table").length, 1);
+});
+
+test("关闭后重开同一 Mission，旧详情失败响应不会显示到新详情", async (t) => {
+  const { harness, pendingDetails, detailRecord } = createDetailReorderHarness();
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("Old title")).click();
+  await waitFor(() => pendingDetails.length === 1, "第一次详情请求未开始");
+  harness.document.querySelector("#mission-close").click();
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("Old title")).click();
+  await waitFor(() => pendingDetails.length === 2, "第二次详情请求未开始");
+  pendingDetails[1].resolve(jsonResponse(detailRecord("New title", "New requirement")));
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "New title", "第二次详情未渲染");
+  pendingDetails[0].reject(new Error("old detail failed"));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(harness.document.querySelector("#mission-heading").textContent, "New title");
+  assert.ok(!harness.document.querySelector("#mission-error").textContent.includes("old detail failed"));
+  assert.ok(harness.document.querySelector("#mission-body").textContent.includes("New requirement"));
 });
