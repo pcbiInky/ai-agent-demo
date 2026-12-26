@@ -90,6 +90,7 @@ const $settingsCancelBtn = $("#settings-cancel-btn");
 const $settingsTitle = $("#settings-title");
 const $settingsSubtitle = $("#settings-subtitle");
 const $settingsSkillsPanel = $("#settings-skills-panel");
+const $settingsAppearancePanel = $("#settings-appearance-panel");
 const $threadPanel = $("#thread-panel");
 const $threadMessages = $("#thread-messages");
 const $threadCloseBtn = $("#thread-close-btn");
@@ -1123,6 +1124,14 @@ function updateThreadReplyBar(threadId) {
   `;
 }
 
+// 同步侧边面板展开状态：窄屏下据此错开设置按钮与面板关闭按钮的点击区域
+function syncSidePanelOpenState() {
+  const anyOpen = Boolean(
+    $threadPanel?.classList.contains("open") || $diffPanel?.classList.contains("open")
+  );
+  document.body.classList.toggle("side-panel-open", anyOpen);
+}
+
 // ── Thread 面板 ──────────────────────────────────────────
 function setupThreadPanel() {
   $threadCloseBtn.addEventListener("click", closeThread);
@@ -1144,6 +1153,7 @@ function openThread(threadId) {
   renderThreadPanel(threadId);
 
   $threadPanel.classList.add("open");
+  syncSidePanelOpenState();
   // 用 rAF 来触发 CSS transition
   requestAnimationFrame(() => {
     $threadPanel.classList.add("visible");
@@ -1156,6 +1166,7 @@ function closeThread() {
   // 等动画结束再隐藏
   _closeThreadTimer = setTimeout(() => {
     $threadPanel.classList.remove("open");
+    syncSidePanelOpenState();
     _closeThreadTimer = null;
   }, 250);
 }
@@ -2744,6 +2755,7 @@ function openDiffPanel(character, messageId, filePath) {
   }
 
   $diffPanel.classList.add("open");
+  syncSidePanelOpenState();
   if (_diffNavFrame) cancelAnimationFrame(_diffNavFrame);
   const gen = ++_diffOpenGen;
   _diffNavFrame = requestAnimationFrame(() => {
@@ -2766,6 +2778,7 @@ function closeDiffPanel() {
   if (_closeDiffTimer) clearTimeout(_closeDiffTimer);
   _closeDiffTimer = setTimeout(() => {
     $diffPanel.classList.remove("open");
+    syncSidePanelOpenState();
     clearDiffNav();
     _closeDiffTimer = null;
   }, 250);
@@ -2783,6 +2796,9 @@ function setupOutsideClickDismiss() {
     if (mouseDownTarget?.closest?.("#thread-panel, #diff-panel, .mermaid-lightbox")) return;
     if (e.target.closest("#thread-panel, #diff-panel, .mermaid-lightbox")) return;
     if (e.target.closest(".thread-quote, .thread-reply-bar, .file-diff-item")) return;
+    // 进入「设置」→「外观」并切换主题时保留已打开的回复/文件修改面板
+    if (mouseDownTarget?.closest?.("#settings-btn, #settings-modal")) return;
+    if (e.target.closest("#settings-btn, #settings-modal")) return;
     if ($threadPanel.classList.contains("open")) closeThread();
     if ($diffPanel.classList.contains("open")) closeDiffPanel();
   });
@@ -4189,14 +4205,19 @@ function renderStaticCharacterTexts() {
   if (noticeEl) noticeEl.innerHTML = buildSystemNoticeHtml();
 }
 
+async function refreshSettingsSkills() {
+  // 只刷新 Skill 内容，不改动当前页签，避免旧请求把已切到「外观」的设置框切回
+  await loadSkillsOverview();
+  await loadSkillTraces();
+}
+
 function setupSettings() {
-  $settingsBtn.addEventListener("click", async () => {
-    await loadSkillsOverview();
-    await loadSkillTraces();
+  $settingsBtn.addEventListener("click", () => {
     renderSettingsForm();
     setSettingsTab(state.settingsTab || "roles");
     hideSettingsError();
     $settingsModal.classList.remove("hidden");
+    refreshSettingsSkills();
   });
 
   $settingsCancelBtn.addEventListener("click", () => {
@@ -4212,14 +4233,12 @@ function setupSettings() {
   });
 
   document.querySelectorAll(".settings-tab[data-settings-tab]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const nextTab = btn.dataset.settingsTab || "roles";
-      if (nextTab === "skills") {
-        await loadSkillsOverview();
-        await loadSkillTraces();
-      }
+      // 先更新页签界面，再按需异步刷新 Skill 内容
       setSettingsTab(nextTab);
       hideSettingsError();
+      if (nextTab === "skills") refreshSettingsSkills();
     });
   });
 
@@ -4282,28 +4301,53 @@ function setupSettings() {
 }
 
 function setSettingsTab(tab) {
-  state.settingsTab = tab;
+  const normalizedTab = tab === "skills" || tab === "appearance" ? tab : "roles";
+  state.settingsTab = normalizedTab;
   document.querySelectorAll(".settings-tab[data-settings-tab]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.settingsTab === tab);
+    const isActive = btn.dataset.settingsTab === normalizedTab;
+    btn.classList.toggle("active", isActive);
+    btn.setAttribute("aria-selected", isActive ? "true" : "false");
   });
 
-  const isRolesTab = tab === "roles";
+  const isRolesTab = normalizedTab === "roles";
+  const isSkillsTab = normalizedTab === "skills";
+  const isAppearanceTab = normalizedTab === "appearance";
+  const tabCopy = {
+    roles: {
+      title: "角色管理",
+      subtitle: "管理角色名称、模型配置。可归档、恢复和新增角色。",
+    },
+    skills: {
+      title: "SKILL 面板",
+      subtitle: "查看最近命中的 Skill 和当前已加载的 Skill 绑定关系。",
+    },
+    appearance: {
+      title: "外观",
+      subtitle: "选择界面主题，更改会立即生效并保存在当前浏览器中。",
+    },
+  }[normalizedTab];
+
   if ($settingsTitle) {
-    $settingsTitle.textContent = isRolesTab ? "角色管理" : "SKILL 面板";
+    $settingsTitle.textContent = tabCopy.title;
   }
   if ($settingsSubtitle) {
-    $settingsSubtitle.textContent = isRolesTab
-      ? "管理角色名称、模型配置。可归档、恢复和新增角色。"
-      : "查看最近命中的 Skill 和当前已加载的 Skill 绑定关系。";
+    $settingsSubtitle.textContent = tabCopy.subtitle;
   }
   if ($settingsForm) {
     $settingsForm.style.display = isRolesTab ? "grid" : "none";
+    $settingsForm.classList.toggle("hidden", !isRolesTab);
   }
   if ($settingsSkillsPanel) {
-    $settingsSkillsPanel.style.display = isRolesTab ? "none" : "grid";
+    $settingsSkillsPanel.style.display = isSkillsTab ? "grid" : "none";
+    $settingsSkillsPanel.classList.toggle("hidden", !isSkillsTab);
+  }
+  if ($settingsAppearancePanel) {
+    $settingsAppearancePanel.style.display = isAppearanceTab ? "grid" : "none";
+    $settingsAppearancePanel.classList.toggle("hidden", !isAppearanceTab);
   }
   if ($settingsSaveBtn) {
     $settingsSaveBtn.style.display = isRolesTab ? "inline-flex" : "none";
+    $settingsSaveBtn.classList.toggle("hidden", !isRolesTab);
   }
 }
 
