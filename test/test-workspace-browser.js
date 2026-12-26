@@ -68,8 +68,12 @@ async function main() {
 
   try {
     // ── 根目录配置 ─────────────────────────────────────────
+    const isLinux = process.platform === "linux";
     const defaultRoots = resolveWorkspaceRoots({ envRoots: "", cwd: rootA });
-    assert(defaultRoots.length === 1 && defaultRoots[0].path === rootA, "未配置环境变量时默认根为启动工作目录");
+    assert(
+      defaultRoots.length === 1 && defaultRoots[0].path === (isLinux ? "/" : rootA),
+      "未配置环境变量时 Linux 默认根为 /，其他平台为启动工作目录",
+    );
     const envRoots = resolveWorkspaceRoots({
       envRoots: `${rootA}${path.delimiter}${rootB}${path.delimiter}${rootA}`,
       cwd: tmpBase,
@@ -312,6 +316,7 @@ async function main() {
 
     // ── 真实服务：默认根、旧路由移除、新建会话工作目录校验 ──
     process.env.PORT = "0";
+    delete process.env.WORKSPACE_BROWSER_ROOTS;
     const server = require("../server");
     if (!server.serverInstance.address()) {
       await new Promise((resolve) => server.serverInstance.once("listening", resolve));
@@ -322,17 +327,27 @@ async function main() {
     try {
       const defaults = await fetch(`http://127.0.0.1:${realPort}/api/workspace/directories`);
       const defaultsBody = await defaults.json();
+      const expectedRoot = isLinux ? "/" : path.resolve(process.cwd());
       assert(
         defaults.status === 200 &&
           defaultsBody.roots.length === 1 &&
-          defaultsBody.roots[0].path === path.resolve(process.cwd()) &&
-          defaultsBody.current === path.resolve(process.cwd()),
-        "默认服务根目录为服务启动工作目录",
+          defaultsBody.roots[0].path === expectedRoot &&
+          defaultsBody.current === expectedRoot &&
+          defaultsBody.parent === null,
+        "目录接口默认从平台根目录开始浏览",
       );
-      const forbidden = await fetch(
+      const outsideRes = await fetch(
         `http://127.0.0.1:${realPort}/api/workspace/directories?path=${encodeURIComponent(outside)}`,
       );
-      assert(forbidden.status === 403, `默认服务对根外路径返回 403（${forbidden.status}）`);
+      if (isLinux) {
+        const outsideBody = await outsideRes.json();
+        assert(
+          outsideRes.status === 200 && outsideBody.root === "/" && outsideBody.current === outside,
+          "Linux 默认可从 / 浏览服务启动目录之外的文件夹",
+        );
+      } else {
+        assert(outsideRes.status === 403, `默认服务对根外路径返回 403（${outsideRes.status}）`);
+      }
       const oldRoute = await fetch(`http://127.0.0.1:${realPort}/api/system/select-directory`, { method: "POST" });
       assert(oldRoute.status === 404, `旧原生目录选择路由返回 404（${oldRoute.status}）`);
 

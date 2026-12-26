@@ -26,7 +26,7 @@ const {
 const deepseekWebSearch = require("./lib/deepseek-web-search");
 
 const app = express();
-// 工作目录浏览器的可浏览根目录：按服务启动工作目录固定，或由 WORKSPACE_BROWSER_ROOTS 配置
+// 工作目录浏览器使用平台默认根目录，WORKSPACE_BROWSER_ROOTS 可覆盖该默认值
 const WORKSPACE_BROWSER_ROOTS = resolveWorkspaceRoots({
   envRoots: process.env.WORKSPACE_BROWSER_ROOTS,
   cwd: process.cwd(),

@@ -28,7 +28,7 @@ npm.cmd start
 
 「对话设置」和「新建会话」的工作目录输入框旁有「浏览」按钮，通过只读接口 `GET /api/workspace/directories` 列出运行 `ai-agent-demo` 的机器上的文件夹（Linux 无桌面环境也可用，手机或其他电脑打开网页看到的是同一台服务端的目录）。该接口与其他 `/api/*` 一样受访问门禁保护，只能返回目录导航信息。
 
-默认只允许浏览服务的启动工作目录；可用 `WORKSPACE_BROWSER_ROOTS` 配置可浏览的根目录列表，多个根目录按系统路径分隔符拼接（Linux/macOS 用 `:`，Windows 用 `;`）。请求路径及其符号链接真实路径都必须落在某个根目录内，根目录之外的路径和链接会被拒绝。
+Linux 默认从 `/` 开始浏览，macOS 和 Windows 默认从服务的启动工作目录开始。可用 `WORKSPACE_BROWSER_ROOTS` 覆盖默认根目录。配置多个根目录时按系统路径分隔符拼接（Linux/macOS 用 `:`，Windows 用 `;`）。请求路径及其符号链接真实路径都必须落在可浏览的根目录范围内。
 
 ```bash
 # Linux / macOS：配置多个根目录
