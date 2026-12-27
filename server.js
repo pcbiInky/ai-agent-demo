@@ -528,7 +528,10 @@ const missionWorkflow = process.getBuiltinModule?.("node:sqlite") && createMissi
   },
   postEvent(sessionId, entry) {
     if (readLogMessages(sessionId).some((message) => message.id === entry.id)) return;
-    const message = { ...entry, role: "user", source: "mission", text: "Mission · " + entry.text };
+    const human = entry.source === "human";
+    const message = human
+      ? { ...entry, role: "user", source: "human" }
+      : { ...entry, role: "user", source: "mission", text: "Mission · " + entry.text };
     appendToLog(sessionId, message);
     emitSSE(sessionId, "mission-message", message);
   },
@@ -1031,13 +1034,31 @@ app.post("/api/tool-result", (req, res) => {
 
 // ── API: 发送消息 ─────────────────────────────────────────
 app.post("/api/chat", (req, res) => {
-  const { text, sessionId } = req.body;
-  if (!text || !sessionId) {
+  const body = req.body || {};
+  const { text, sessionId, requestId } = body;
+  if (typeof sessionId !== "string" || !sessionId) {
     return res.status(400).json({ error: "text 和 sessionId 不能为空" });
+  }
+  if (typeof text !== "string") {
+    return res.status(400).json({ error: "text 须为文本" });
   }
 
   if (missionWorkflow?.hasSession(sessionId)) {
-    return res.status(409).json({ error: "Mission 专属会话由工作流调度，请在 Mission Table 操作" });
+    try {
+      const result = missionWorkflow.sendHumanMessage(sessionId, { text, requestId });
+      return res.json({
+        messageId: result.messageId,
+        timestamp: result.timestamp,
+        mentions: [],
+        resumed: result.resumed,
+      });
+    } catch (error) {
+      return res.status(error.status || 400).json({ error: error.message });
+    }
+  }
+
+  if (!text) {
+    return res.status(400).json({ error: "text 和 sessionId 不能为空" });
   }
 
   // 确保会话存在（如果是旧会话没有 session 文件，用所有未归档角色初始化）
@@ -1664,6 +1685,9 @@ function appendToLog(sessionId, message) {
     log = { sessionId, createdAt: Date.now(), messages: [] };
   }
 
+  if (message?.id && Array.isArray(log.messages) && log.messages.some((entry) => entry.id === message.id)) {
+    return;
+  }
   log.messages.push(message);
   fs.writeFileSync(filePath, JSON.stringify(log, null, 2));
 }

@@ -11,6 +11,7 @@ const { test } = require("node:test");
 const { JSDOM } = require("jsdom");
 
 const html = fs.readFileSync(path.join(__dirname, "..", "public", "index.html"), "utf8");
+const appJs = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
 const missionJs = fs.readFileSync(path.join(__dirname, "..", "public", "mission.js"), "utf8");
 const missionCss = fs.readFileSync(path.join(__dirname, "..", "public", "mission.css"), "utf8");
 
@@ -902,4 +903,811 @@ test("应用草稿后清空已勾选前置、清空查询并回到未过滤第�
   assert.match(pager.info(), /第\s*1\s*\/\s*2\s*页/);
   assert.equal(pager.prev.disabled, true);
   assert.equal(pager.next.disabled, false);
+});
+
+test("Mission 详情在已有会话阻塞时提示可在会话中发送处理意见", async (t) => {
+  const list = [
+    mission("m1", "blocked", { number: 1, title: "已有会话阻塞", status: "阻塞", error: "等待处理" }),
+    mission("m2", "blocked", { number: 2, title: "未建会话阻塞", status: "阻塞", sessionId: null, error: "配置错误" }),
+  ];
+  const detail = (id) => {
+    const item = list.find((entry) => entry.id === id);
+    return {
+      ...item,
+      repo: { directory: "/tmp/repo", branch: "main" },
+      skipHumanReview: false,
+      dependencyIds: [],
+      dependencies: [],
+      history: [],
+      reviews: [],
+      completions: [],
+      requirement: "req",
+      criteria: "crit",
+    };
+  };
+  const harness = createPublishHarness((target, method) => {
+    const { pathname } = new URL(target, "http://localhost/");
+    if (pathname === "/api/missions" && method === "GET") {
+      return jsonResponse({ missions: list, counts: {}, toolApprovals: [] });
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    if (method === "GET" && pathname.startsWith("/api/missions/")) {
+      const id = decodeURIComponent(pathname.slice("/api/missions/".length));
+      return jsonResponse(detail(id));
+    }
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("已有会话阻塞")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "已有会话阻塞",
+    "阻塞 Mission 详情未打开");
+  const text = harness.document.querySelector("#mission-body").textContent;
+  assert.match(text, /会话.*处理意见/);
+  assert.ok([...harness.document.querySelectorAll("#mission-body button")].some((node) => node.textContent === "打开会话"));
+  assert.ok([...harness.document.querySelectorAll("#mission-body button")].some((node) => node.textContent === "重试"));
+
+  (await harness.button("返回 Mission Table")).click();
+  (await harness.button("未建会话阻塞")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "未建会话阻塞",
+    "未建会话阻塞详情未打开");
+  const noSessionText = harness.document.querySelector("#mission-body").textContent;
+  assert.doesNotMatch(noSessionText, /会话.*处理意见/);
+  assert.ok([...harness.document.querySelectorAll("#mission-body button")].some((node) => node.textContent === "修改目标"));
+});
+
+function createMissionChatHarness() {
+  const roles = { Architect: { cli: "codex", id: "role-a", archived: false, model: "m" } };
+  const histories = {
+    "sess-mission": {
+      sessionId: "sess-mission", createdAt: 1,
+      messages: [{ id: "a1", role: "assistant", character: "Architect", text: "mission-source-history", timestamp: 10 }],
+      lastSeq: 0, activeThinking: [], pendingApprovals: [],
+    },
+    "sess-other": {
+      sessionId: "sess-other", createdAt: 1, messages: [], lastSeq: 0, activeThinking: [], pendingApprovals: [],
+    },
+    "sess-fresh-mission": {
+      sessionId: "sess-fresh-mission", createdAt: 1,
+      messages: [{ id: "fresh-a1", role: "assistant", character: "Architect", text: "fresh mission history", timestamp: 30 }],
+      lastSeq: 0, activeThinking: [], pendingApprovals: [],
+    },
+  };
+  const metas = {
+    "sess-mission": { title: "Mission", displayTitle: "Mission", workingDirectory: "/repo", missionManaged: true },
+    "sess-other": { title: "Other", displayTitle: "Other", workingDirectory: "/repo", missionManaged: false },
+    "sess-fresh-mission": {
+      title: "Fresh Mission", displayTitle: "Fresh Mission", workingDirectory: "/repo", missionManaged: true,
+    },
+  };
+  const membersBySession = {
+    "sess-mission": [],
+    "sess-other": [{ id: "role-a", name: "Architect", cli: "codex", model: "m" }],
+    "sess-fresh-mission": [],
+  };
+  const chatRequests = [];
+  const chatHandlers = [];
+  const esInstances = [];
+  const heldMissionMeta = [];
+  const heldMembers = [];
+  const heldHistory = [];
+  const holdMetaCounts = new Map();
+  const holdMemberCounts = new Map();
+  const holdHistoryCounts = new Map();
+  const failMetaCounts = new Map();
+  const failMemberCounts = new Map();
+  const jsonResponse = (payload) => ({
+    ok: true, status: 200,
+    headers: { get: () => "application/json" },
+    json: async () => JSON.parse(JSON.stringify(payload)),
+    text: async () => JSON.stringify(payload),
+  });
+  const ok = (payload) => Promise.resolve(jsonResponse(payload));
+  class MockEventSource {
+    constructor(url) { this.url = url; this.listeners = {}; esInstances.push(this); }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    emit(type, data) { for (const fn of this.listeners[type] || []) fn({ data: JSON.stringify(data) }); }
+    close() {}
+  }
+  const dom = new JSDOM(html, {
+    runScripts: "outside-only",
+    url: "http://localhost/",
+    beforeParse(window) {
+      window.EventSource = MockEventSource;
+      window.ResizeObserver = class { observe() {} disconnect() {} unobserve() {} };
+      window.requestAnimationFrame = (cb) => setTimeout(cb, 0);
+      window.sessionStorage.setItem("sessionId", "sess-mission");
+      window.fetch = (url, options = {}) => {
+        const target = String(url);
+        if (target.includes("/api/characters")) return ok({ characters: roles });
+        if (target.includes("/api/history")) {
+          const sessionId = new URL(target, "http://localhost/").searchParams.get("sessionId");
+          const payload = histories[sessionId] || histories["sess-mission"];
+          if ((holdHistoryCounts.get(sessionId) || 0) > 0) {
+            holdHistoryCounts.set(sessionId, holdHistoryCounts.get(sessionId) - 1);
+            return new Promise((resolve) => heldHistory.push({ sessionId, resolve, payload }));
+          }
+          return ok(payload);
+        }
+        if (target.includes("/api/sessions/") && target.includes("/members") && !target.includes("runtime-metrics")) {
+          const sessionId = target.split("/api/sessions/")[1].split("/")[0];
+          if ((failMemberCounts.get(sessionId) || 0) > 0) {
+            failMemberCounts.set(sessionId, failMemberCounts.get(sessionId) - 1);
+            return Promise.reject(new Error("members failed"));
+          }
+          const payload = { members: membersBySession[sessionId] || [] };
+          if ((holdMemberCounts.get(sessionId) || 0) > 0) {
+            holdMemberCounts.set(sessionId, holdMemberCounts.get(sessionId) - 1);
+            return new Promise((resolve) => heldMembers.push({ sessionId, resolve, payload }));
+          }
+          return ok(payload);
+        }
+        if (target.includes("/api/sessions/") && target.includes("skill-traces")) return ok({ traces: [] });
+        if (target.includes("/api/sessions/") && target.includes("runtime-metrics")) return ok({});
+        if (/\/api\/sessions\/[^/]+$/.test(target)) {
+          const sessionId = target.split("/").pop();
+          if ((failMetaCounts.get(sessionId) || 0) > 0) {
+            failMetaCounts.set(sessionId, failMetaCounts.get(sessionId) - 1);
+            return Promise.reject(new Error("meta failed"));
+          }
+          const payload = { session: metas[sessionId] || metas["sess-mission"], members: membersBySession[sessionId] || [] };
+          if ((holdMetaCounts.get(sessionId) || 0) > 0) {
+            holdMetaCounts.set(sessionId, holdMetaCounts.get(sessionId) - 1);
+            return new Promise((resolve) => heldMissionMeta.push({ sessionId, resolve, payload }));
+          }
+          return ok(payload);
+        }
+        if (target.endsWith("/api/skills")) return ok({ skills: [], config: null });
+        if (target.includes("/skill-traces")) return ok({ traces: [] });
+        if (target.endsWith("/api/sessions")) return ok({ sessions: [] });
+        if (target.endsWith("/api/chat")) {
+          chatRequests.push(JSON.parse(options.body));
+          return new Promise((resolve, reject) => chatHandlers.push({ resolve, reject }));
+        }
+        return ok({});
+      };
+    },
+  });
+  dom.window.eval(appJs);
+  const document = dom.window.document;
+  const input = () => document.querySelector("#message-input");
+  const userNodes = () => [...document.querySelectorAll("#messages .message.user")];
+  async function boot() {
+    await waitFor(() => document.querySelector("#chat-title-text")?.textContent === "Mission", "Mission 会话未加载");
+    return esInstances[esInstances.length - 1];
+  }
+  function resolveChat(payload) {
+    const handler = chatHandlers.shift();
+    handler.resolve(jsonResponse(payload));
+  }
+  function loseChat() {
+    const handler = chatHandlers.shift();
+    handler.reject(new Error("network lost"));
+  }
+  function holdNextMeta(sessionId) {
+    holdMetaCounts.set(sessionId, (holdMetaCounts.get(sessionId) || 0) + 1);
+  }
+  function holdNextMissionMeta() {
+    holdNextMeta("sess-mission");
+  }
+  function holdNextMembers(sessionId) {
+    holdMemberCounts.set(sessionId, (holdMemberCounts.get(sessionId) || 0) + 1);
+  }
+  function failNextMeta(sessionId) {
+    failMetaCounts.set(sessionId, (failMetaCounts.get(sessionId) || 0) + 1);
+  }
+  function holdNextHistory(sessionId) {
+    holdHistoryCounts.set(sessionId, (holdHistoryCounts.get(sessionId) || 0) + 1);
+  }
+  function releaseHeldHistory(sessionId) {
+    const index = sessionId ? heldHistory.findIndex((entry) => entry.sessionId === sessionId) : 0;
+    if (index < 0) return false;
+    const [entry] = heldHistory.splice(index, 1);
+    entry.resolve(jsonResponse(entry.payload));
+    return true;
+  }
+  function failNextMembers(sessionId) {
+    failMemberCounts.set(sessionId, (failMemberCounts.get(sessionId) || 0) + 1);
+  }
+  function releaseHeldMeta(sessionId) {
+    const index = sessionId ? heldMissionMeta.findIndex((entry) => entry.sessionId === sessionId) : 0;
+    if (index < 0) return false;
+    const [entry] = heldMissionMeta.splice(index, 1);
+    entry.resolve(jsonResponse(entry.payload));
+    return true;
+  }
+  function releaseHeldMembers(sessionId) {
+    const index = sessionId ? heldMembers.findIndex((entry) => entry.sessionId === sessionId) : 0;
+    if (index < 0) return false;
+    const [entry] = heldMembers.splice(index, 1);
+    entry.resolve(jsonResponse(entry.payload));
+    return true;
+  }
+  function releaseHeldMissionMeta() {
+    return releaseHeldMeta();
+  }
+  function failHeldMeta(sessionId, status = 503) {
+    const index = sessionId ? heldMissionMeta.findIndex((entry) => entry.sessionId === sessionId) : 0;
+    if (index < 0) return false;
+    const [entry] = heldMissionMeta.splice(index, 1);
+    entry.resolve({
+      ok: false, status,
+      headers: { get: () => "application/json" },
+      json: async () => ({ error: "load failed" }),
+      text: async () => JSON.stringify({ error: "load failed" }),
+    });
+    return true;
+  }
+  return {
+    dom, window: dom.window, document, histories, chatRequests, chatHandlers, esInstances,
+    heldMissionMeta, heldMembers, heldHistory, input, userNodes, boot, resolveChat, loseChat,
+    holdNextMeta, releaseHeldMeta, holdNextMissionMeta, holdNextMembers,
+    failNextMeta, failNextMembers, failHeldMeta, releaseHeldMembers, releaseHeldMissionMeta,
+    holdNextHistory, releaseHeldHistory,
+    close() { dom.window.close(); },
+  };
+}
+
+test("Mission 会话按 requestId 关联待发消息并按服务端消息 ID 去重", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  const es = await harness.boot();
+  const input = harness.input();
+
+  input.value = "同一文本";
+  const first = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 1, "本地请求未发出");
+  assert.equal(typeof harness.chatRequests[0].requestId, "string");
+  es.emit("mission-message", {
+    id: "other-id", source: "human", text: "同一文本", timestamp: 1001, requestId: "other-request",
+  });
+  assert.equal(harness.userNodes().length, 2, "另一客户端的同文消息应单独显示");
+  harness.resolveChat({ messageId: "local-id", timestamp: 1002, mentions: [], resumed: false });
+  await first;
+  assert.equal(harness.userNodes().length, 2, "本地回执不能移除另一客户端的同文消息");
+  assert.deepEqual(harness.userNodes().map((node) => node.dataset.msgId).sort(), ["local-id", "other-id"]);
+
+  input.value = "自己的消息";
+  const second = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 2, "第二个本地请求未发出");
+  const ownRequest = harness.chatRequests[1];
+  es.emit("mission-message", {
+    id: "own-id", source: "human", text: "自己的消息", timestamp: 1003, requestId: ownRequest.requestId,
+  });
+  assert.equal(harness.userNodes().length, 3, "自身 SSE 应复用对应的乐观气泡");
+  harness.resolveChat({ messageId: "own-id", timestamp: 1003, mentions: [], resumed: false });
+  await second;
+  assert.equal(harness.userNodes().length, 3);
+  assert.equal(harness.userNodes()[2].dataset.msgId, "own-id");
+});
+
+test("Mission 会话在重建历史或切换会话后补渲染迟到的消息确认", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  const es = await harness.boot();
+  const input = harness.input();
+
+  input.value = "重建后迟到SSE";
+  const lateSse = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 1, "迟到 SSE 请求未发出");
+  const sseRequest = harness.chatRequests[0];
+  await harness.window.loadHistory();
+  assert.equal(harness.userNodes().length, 0, "历史重建应移除乐观气泡");
+  es.emit("mission-message", {
+    id: "late-sse-id", source: "human", text: "重建后迟到SSE", timestamp: 1004, requestId: sseRequest.requestId,
+  });
+  assert.equal(harness.userNodes().length, 1, "迟到的 SSE 应补渲染缺失气泡");
+  assert.equal(harness.userNodes()[0].dataset.msgId, "late-sse-id");
+  assert.equal(harness.userNodes()[0].querySelector(".bubble").textContent, "重建后迟到SSE");
+  harness.resolveChat({ messageId: "late-sse-id", timestamp: 1004, mentions: [], resumed: false });
+  await lateSse;
+  assert.equal(harness.userNodes().length, 1);
+
+  input.value = "重建后迟到回执";
+  const lateReceipt = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 2, "迟到回执请求未发出");
+  await harness.window.loadHistory();
+  assert.equal(harness.userNodes().length, 0);
+  harness.resolveChat({ messageId: "late-http-id", timestamp: 1005, mentions: [], resumed: false });
+  await lateReceipt;
+  assert.equal(harness.userNodes().length, 1, "迟到的 HTTP 回执应补渲染缺失气泡");
+  assert.equal(harness.userNodes()[0].dataset.msgId, "late-http-id");
+  assert.equal(harness.userNodes()[0].querySelector(".bubble").textContent, "重建后迟到回执");
+
+  input.value = "跨会话消息";
+  const crossing = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 3, "跨会话请求未发出");
+  await harness.window.switchSession("sess-other");
+  harness.resolveChat({ messageId: "cross-id", timestamp: 1006, mentions: [], resumed: true });
+  await crossing;
+  assert.equal(harness.userNodes().length, 0, "旧会话回执不得更新当前会话");
+  assert.doesNotMatch(harness.document.querySelector("#messages").textContent, /当前阶段已重新排队/);
+  harness.histories["sess-mission"].messages.push({
+    id: "cross-id", role: "user", source: "human", text: "跨会话消息", timestamp: 1006,
+  });
+  await harness.window.switchSession("sess-mission");
+  await waitFor(() => harness.userNodes().length === 1, "切回会话后历史未显示已保存消息");
+  assert.equal(harness.userNodes()[0].dataset.msgId, "cross-id");
+});
+
+test("Mission 发送成功后的迟到元数据不覆盖已切换的普通会话", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+
+  harness.holdNextMissionMeta();
+  input.value = "Mission 消息";
+  const sending = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 1, "Mission 消息未发出");
+  harness.resolveChat({ messageId: "mission-id", timestamp: 2000, mentions: [], resumed: false });
+  await sending;
+  await waitFor(() => harness.heldMissionMeta.length === 1, "发送成功后的会话元数据请求未发出");
+
+  await harness.window.switchSession("sess-other");
+  assert.equal(harness.document.querySelector("#chat-title-text").textContent, "Other");
+  assert.equal(input.placeholder, "输入消息... (@ 召唤角色)");
+  assert.equal(input.disabled, false);
+  harness.releaseHeldMissionMeta();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(harness.document.querySelector("#chat-title-text").textContent, "Other");
+  assert.equal(input.placeholder, "输入消息... (@ 召唤角色)");
+  assert.equal(input.disabled, false);
+
+  input.value = "@所有人 下一条";
+  const normalSend = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 2, "普通会话消息未发出");
+  const normalRequest = harness.chatRequests[1];
+  assert.equal(normalRequest.sessionId, "sess-other");
+  assert.equal(normalRequest.text, "@Architect 下一条");
+  assert.equal(Object.prototype.hasOwnProperty.call(normalRequest, "requestId"), false);
+  harness.resolveChat({
+    messageId: "normal-id", mentions: [{ character: "Architect", prompt: "下一条" }], timestamp: 2001,
+  });
+  await normalSend;
+});
+
+test("Mission 并发发送失败后分别保留文本与原请求 ID 供重试", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  const es = await harness.boot();
+  const input = harness.input();
+
+  input.value = "第一条";
+  const first = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 1, "第一条消息未发出");
+  input.value = "第二条";
+  const second = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 2, "第二条消息未发出");
+  const firstRequest = harness.chatRequests[0];
+  const secondRequest = harness.chatRequests[1];
+  assert.notEqual(firstRequest.requestId, secondRequest.requestId);
+
+  harness.loseChat();
+  await first;
+  harness.loseChat();
+  await second;
+  assert.equal(input.value, "第一条", "失败后输入框应保留首条待重试文本");
+
+  es.emit("mission-message", {
+    id: "first-id", source: "human", text: "第一条", timestamp: 3001, requestId: firstRequest.requestId,
+  });
+  assert.equal(harness.userNodes().length, 1);
+
+  const retryFirst = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 3, "第一条重试未发出");
+  assert.equal(harness.chatRequests[2].text, "第一条");
+  assert.equal(harness.chatRequests[2].requestId, firstRequest.requestId);
+  harness.resolveChat({ messageId: "first-id", timestamp: 3001, mentions: [], resumed: false });
+  await retryFirst;
+  assert.equal(harness.userNodes().length, 1);
+  assert.equal(harness.userNodes()[0].dataset.msgId, "first-id");
+
+  input.value = "第二条";
+  const retrySecond = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 4, "第二条重试未发出");
+  assert.equal(harness.chatRequests[3].text, "第二条");
+  assert.equal(harness.chatRequests[3].requestId, secondRequest.requestId);
+  harness.resolveChat({ messageId: "second-id", timestamp: 3002, mentions: [], resumed: false });
+  await retrySecond;
+  assert.equal(harness.userNodes().length, 2);
+});
+
+test("切换会话目标元数据就绪前不接受发送，两个切换方向使用目标规则", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+
+  harness.holdNextMeta("sess-other");
+  const switchingToNormal = harness.window.switchSession("sess-other");
+  await waitFor(() => harness.heldMissionMeta.length === 1, "普通会话元数据请求未发出");
+  assert.equal(input.disabled, true, "目标元数据就绪前输入框应禁用");
+  input.value = "@所有人 下一条";
+  await harness.window.sendMessage();
+  assert.equal(harness.chatRequests.length, 0, "目标元数据就绪前不得发送");
+  assert.equal(input.value, "@所有人 下一条", "未发送时应保留输入文本");
+  harness.releaseHeldMeta("sess-other");
+  await switchingToNormal;
+  assert.equal(input.disabled, false);
+  assert.equal(harness.document.querySelector("#chat-title-text").textContent, "Other");
+
+  input.value = "@所有人 下一条";
+  const normalSend = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 1, "普通会话消息未发出");
+  assert.equal(harness.chatRequests[0].sessionId, "sess-other");
+  assert.equal(harness.chatRequests[0].text, "@Architect 下一条");
+  assert.equal(Object.prototype.hasOwnProperty.call(harness.chatRequests[0], "requestId"), false);
+  harness.resolveChat({ messageId: "normal-id", mentions: [{ character: "Architect", prompt: "下一条" }], timestamp: 4001 });
+  await normalSend;
+
+  harness.holdNextMeta("sess-mission");
+  const switchingToMission = harness.window.switchSession("sess-mission");
+  await waitFor(() => harness.heldMissionMeta.length === 1, "Mission 会话元数据请求未发出");
+  assert.equal(input.disabled, true);
+  input.value = "@所有人 原样保存";
+  await harness.window.sendMessage();
+  assert.equal(harness.chatRequests.length, 1, "Mission 元数据就绪前不得发送");
+  assert.equal(input.value, "@所有人 原样保存");
+  harness.releaseHeldMeta("sess-mission");
+  await switchingToMission;
+  assert.equal(input.disabled, false);
+  assert.match(input.placeholder, /阻塞时发送消息可重试当前阶段/);
+
+  input.value = "@所有人 原样保存";
+  const missionSend = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 2, "Mission 会话消息未发出");
+  assert.equal(harness.chatRequests[1].sessionId, "sess-mission");
+  assert.equal(harness.chatRequests[1].text, "@所有人 原样保存");
+  assert.equal(typeof harness.chatRequests[1].requestId, "string");
+  harness.resolveChat({ messageId: "mission-id", timestamp: 4002, mentions: [], resumed: false });
+  await missionSend;
+});
+
+test("被后续切换替代的 Mission 切回不会恢复失败草稿到普通会话", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+
+  input.value = "Mission 失败草稿";
+  const failing = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 1, "Mission 消息未发出");
+  await harness.window.switchSession("sess-other");
+  harness.loseChat();
+  await failing;
+  assert.equal(input.value, "", "Mission 发送失败不应写入当前普通会话输入框");
+
+  harness.holdNextMeta("sess-mission");
+  const staleSwitch = harness.window.switchSession("sess-mission");
+  await waitFor(() => harness.heldMissionMeta.length === 1, "切回 Mission 元数据请求未发出");
+  assert.equal(input.disabled, true);
+  await harness.window.switchSession("sess-other");
+  assert.equal(input.disabled, false);
+  assert.equal(harness.document.querySelector("#chat-title-text").textContent, "Other");
+  assert.equal(input.value, "");
+
+  harness.releaseHeldMeta("sess-mission");
+  await staleSwitch;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(harness.document.querySelector("#chat-title-text").textContent, "Other");
+  assert.equal(input.placeholder, "输入消息... (@ 召唤角色)");
+  assert.equal(input.value, "", "被替代的旧切换不得把 Mission 失败草稿填入普通会话");
+  assert.equal(harness.userNodes().length, 0);
+});
+
+test("目标会话成员加载完成前不接受发送", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+
+  harness.holdNextMembers("sess-other");
+  const switching = harness.window.switchSession("sess-other");
+  await waitFor(() => harness.heldMembers.length === 1, "普通会话成员请求未发出");
+  assert.equal(input.disabled, true, "成员未加载完成时不应开放发送");
+  input.value = "@所有人 下一条";
+  await harness.window.sendMessage();
+  assert.equal(harness.chatRequests.length, 0, "成员未就绪时不得提交消息");
+  assert.equal(input.value, "@所有人 下一条");
+  harness.releaseHeldMembers("sess-other");
+  await switching;
+  assert.equal(input.disabled, false);
+  assert.equal(harness.document.querySelector("#chat-title-text").textContent, "Other");
+
+  input.value = "@所有人 下一条";
+  const sending = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 1, "普通会话消息未发出");
+  assert.equal(harness.chatRequests[0].text, "@Architect 下一条");
+  assert.equal(Object.prototype.hasOwnProperty.call(harness.chatRequests[0], "requestId"), false);
+  harness.resolveChat({ messageId: "members-id", mentions: [{ character: "Architect", prompt: "下一条" }], timestamp: 5001 });
+  await sending;
+});
+
+test("切入 Mission 元数据失败时保留文本并可在重试后按 Mission 规则发送", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+
+  await harness.window.switchSession("sess-other");
+  input.value = "@所有人 原样保存";
+  harness.failNextMeta("sess-mission");
+  await harness.window.switchSession("sess-mission");
+  assert.equal(input.value, "", "普通会话草稿不得随切入带入 Mission");
+  assert.match(input.placeholder, /重试/);
+  assert.equal(harness.chatRequests.length, 0);
+
+  input.value = "@所有人 原样保存";
+  harness.failNextMeta("sess-mission");
+  await harness.window.sendMessage();
+  assert.equal(harness.chatRequests.length, 0, "元数据仍失败时不得发送");
+  assert.equal(input.value, "@所有人 原样保存");
+
+  const sending = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 1, "元数据恢复后 Mission 消息未发出");
+  assert.equal(harness.chatRequests[0].sessionId, "sess-mission");
+  assert.equal(harness.chatRequests[0].text, "@所有人 原样保存");
+  assert.equal(typeof harness.chatRequests[0].requestId, "string");
+  harness.resolveChat({ messageId: "retry-meta-id", timestamp: 5002, mentions: [], resumed: false });
+  await sending;
+});
+
+test("Mission 失败草稿按会话保存并在切出切回时恢复", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+
+  input.value = "Mission 失败草稿";
+  const failing = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 1, "Mission 消息未发出");
+  harness.loseChat();
+  await failing;
+  assert.equal(input.value, "Mission 失败草稿");
+
+  await harness.window.switchSession("sess-other");
+  assert.equal(input.value, "", "Mission 失败草稿不得出现在普通会话输入框");
+  await harness.window.switchSession("sess-mission");
+  assert.equal(input.value, "Mission 失败草稿", "切回 Mission 应恢复其失败草稿");
+});
+
+test("普通会话与 Mission 草稿按会话隔离，目标无草稿清空并恢复原草稿", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+
+  await harness.window.switchSession("sess-other");
+  input.value = "@Architect 普通会话草稿";
+  await harness.window.switchSession("sess-mission");
+  assert.equal(input.value, "", "切入无草稿的 Mission 应清空普通会话来源草稿");
+  await harness.window.sendMessage();
+  assert.equal(harness.chatRequests.length, 0, "空输入不得提交到 Mission");
+  await harness.window.switchSession("sess-other");
+  assert.equal(input.value, "@Architect 普通会话草稿", "返回普通会话应恢复原草稿");
+});
+
+test("元数据失败后重试发送会恢复目标历史与 SSE 连接", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+  harness.histories["sess-other"].messages = [
+    { id: "other-a1", role: "assistant", character: "Architect", text: "普通会话历史", timestamp: 20 },
+  ];
+  await harness.window.switchSession("sess-other");
+  await waitFor(() => harness.document.querySelector("#messages").textContent.includes("普通会话历史"),
+    "普通会话历史未加载");
+  const esBefore = harness.esInstances.length;
+
+  harness.failNextMeta("sess-mission");
+  await harness.window.switchSession("sess-mission");
+  assert.match(input.placeholder, /重试/);
+  input.value = "重试后的 Mission 消息";
+  const sending = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 1, "元数据恢复后的消息未发出");
+  await waitFor(() => harness.document.querySelector("#messages").textContent.includes("mission-source-history"),
+    "重试后未加载 Mission 历史");
+  assert.doesNotMatch(harness.document.querySelector("#messages").textContent, /普通会话历史/);
+  const latestEs = harness.esInstances[harness.esInstances.length - 1];
+  assert.ok(harness.esInstances.length > esBefore, "重试后应重新建立 SSE 连接");
+  assert.ok(latestEs.url.includes("sessionId=sess-mission"), "新 SSE 应连接到目标 Mission 会话");
+  assert.equal(harness.chatRequests[0].sessionId, "sess-mission");
+  assert.equal(harness.chatRequests[0].text, "重试后的 Mission 消息");
+  assert.equal(typeof harness.chatRequests[0].requestId, "string");
+  harness.resolveChat({ messageId: "retry-history-id", timestamp: 5003, mentions: [], resumed: true });
+  await sending;
+  assert.match(harness.document.querySelector("#messages").textContent, /当前阶段已重新排队/);
+});
+
+test("首次切入未缓存 Mission 后快速切走不会把普通会话草稿存成 Mission 草稿", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+
+  await harness.window.switchSession("sess-other");
+  input.value = "@Architect 普通会话草稿";
+  harness.holdNextMeta("sess-fresh-mission");
+  const firstSwitch = harness.window.switchSession("sess-fresh-mission");
+  await waitFor(() => harness.heldMissionMeta.length === 1, "首次 Mission 元数据请求未发出");
+  assert.equal(input.value, "", "切入未缓存 Mission 应立即清空来源草稿");
+
+  await harness.window.switchSession("sess-other");
+  assert.equal(input.value, "@Architect 普通会话草稿", "提前切回普通会话应恢复原草稿");
+  harness.releaseHeldMeta("sess-fresh-mission");
+  await firstSwitch;
+
+  await harness.window.switchSession("sess-fresh-mission");
+  assert.equal(input.value, "", "再次打开该 Mission 时不得出现普通会话草稿");
+  await harness.window.sendMessage();
+  assert.equal(harness.chatRequests.length, 0, "普通会话草稿不得提交到该 Mission");
+  await harness.window.switchSession("sess-other");
+  assert.equal(input.value, "@Architect 普通会话草稿", "返回普通会话仍应恢复原草稿");
+});
+
+test("首次加载失败的 Mission 切回无草稿普通会话时清空重试输入", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+
+  await harness.window.switchSession("sess-other");
+  harness.failNextMeta("sess-fresh-mission");
+  await harness.window.switchSession("sess-fresh-mission");
+  assert.equal(input.value, "");
+  input.value = "@Architect 处理意见";
+
+  await harness.window.switchSession("sess-other");
+  assert.equal(input.value, "", "Mission 的处理意见不得带入无草稿的普通会话");
+  await harness.window.sendMessage();
+  assert.equal(harness.chatRequests.length, 0, "普通会话不得提交 Mission 的处理意见");
+
+  await harness.window.switchSession("sess-fresh-mission");
+  assert.equal(input.value, "@Architect 处理意见", "切回 Mission 应恢复其草稿");
+});
+
+test("切换时同步清除来源会话内容，元数据失败在目标显示加载失败状态", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+  await waitFor(() => harness.document.querySelector("#messages").textContent.includes("mission-source-history"),
+    "来源 Mission 历史未渲染");
+
+  harness.failNextMeta("sess-other");
+  const switching = harness.window.switchSession("sess-other");
+  assert.ok(!harness.document.querySelector("#messages").textContent.includes("mission-source-history"),
+    "切换开始时应同步清除来源会话内容");
+  await switching;
+  assert.match(input.placeholder, /重试/);
+  assert.ok(!harness.document.querySelector("#messages").textContent.includes("mission-source-history"));
+  assert.match(harness.document.querySelector("#messages").textContent, /加载失败|重试/);
+
+  await harness.window.switchSession("sess-other");
+  assert.equal(input.placeholder, "输入消息... (@ 召唤角色)");
+  assert.ok(!harness.document.querySelector("#messages").textContent.includes("mission-source-history"));
+});
+
+test("A→B→A 后首次加载的旧元数据 503 不覆盖已就绪的 A 会话", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+  await harness.window.switchSession("sess-other");
+
+  harness.holdNextMeta("sess-fresh-mission");
+  const firstOpen = harness.window.switchSession("sess-fresh-mission");
+  await waitFor(() => harness.heldMissionMeta.length === 1, "首次 Mission 元数据请求未发出");
+  await harness.window.switchSession("sess-other");
+  await harness.window.switchSession("sess-fresh-mission");
+  await waitFor(() => harness.document.querySelector("#messages").textContent.includes("fresh mission history"),
+    "第二次加载 Mission 历史未显示");
+  assert.equal(input.disabled, false);
+  assert.match(input.placeholder, /阻塞时发送消息可重试当前阶段/);
+
+  harness.failHeldMeta("sess-fresh-mission", 503);
+  await firstOpen;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(harness.document.querySelector("#chat-title-text").textContent, "Fresh Mission");
+  assert.equal(input.disabled, false);
+  assert.match(input.placeholder, /阻塞时发送消息可重试当前阶段/);
+  assert.doesNotMatch(input.placeholder, /加载失败/);
+
+  input.value = "@所有人 保留";
+  const sending = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 1, "旧响应后 Mission 消息未发出");
+  assert.equal(harness.chatRequests[0].sessionId, "sess-fresh-mission");
+  assert.equal(harness.chatRequests[0].text, "@所有人 保留");
+  assert.equal(typeof harness.chatRequests[0].requestId, "string");
+  harness.resolveChat({ messageId: "fresh-ok", timestamp: 6001, mentions: [], resumed: false });
+  await sending;
+});
+
+test("A→B→A 后旧历史快照不覆盖已确认消息且不重建 SSE", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+  await harness.window.switchSession("sess-other");
+
+  harness.holdNextHistory("sess-mission");
+  const oldSwitch = harness.window.switchSession("sess-mission");
+  await waitFor(() => harness.heldHistory.length === 1, "首次 Mission 历史请求未发出");
+  await harness.window.switchSession("sess-other");
+  await harness.window.switchSession("sess-mission");
+  await waitFor(() => harness.document.querySelector("#messages").textContent.includes("mission-source-history"),
+    "第二次 Mission 历史未加载");
+
+  input.value = "新确认消息";
+  const sending = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 1, "Mission 消息未发出");
+  harness.resolveChat({ messageId: "confirmed-id", timestamp: 7001, mentions: [], resumed: false });
+  await sending;
+  assert.equal(harness.userNodes().length, 1);
+  assert.equal(harness.userNodes()[0].dataset.msgId, "confirmed-id");
+  const esCount = harness.esInstances.length;
+  const currentEs = harness.esInstances[harness.esInstances.length - 1];
+
+  harness.releaseHeldHistory("sess-mission");
+  await oldSwitch;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(harness.userNodes().length, 1, "旧历史快照不得抹掉已确认消息");
+  assert.equal(harness.userNodes()[0].dataset.msgId, "confirmed-id");
+  assert.match(harness.document.querySelector("#messages").textContent, /新确认消息/);
+  assert.equal(harness.esInstances.length, esCount, "旧切换不得重建 SSE");
+  assert.equal(harness.esInstances[harness.esInstances.length - 1], currentEs);
+});
+
+test("第二次进入 Mission 元数据失败时旧历史快照不覆盖加载失败提示", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+  await harness.window.switchSession("sess-other");
+
+  harness.holdNextHistory("sess-mission");
+  const oldSwitch = harness.window.switchSession("sess-mission");
+  await waitFor(() => harness.heldHistory.length === 1, "首次 Mission 历史请求未发出");
+  await harness.window.switchSession("sess-other");
+  harness.failNextMeta("sess-mission");
+  await harness.window.switchSession("sess-mission");
+  assert.match(harness.document.querySelector("#messages").textContent, /加载失败/);
+  assert.match(input.placeholder, /重试/);
+
+  harness.releaseHeldHistory("sess-mission");
+  await oldSwitch;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const text = harness.document.querySelector("#messages").textContent;
+  assert.match(text, /加载失败/, "旧历史快照不得覆盖加载失败提示");
+  assert.ok(!text.includes("mission-source-history"), "失败状态不得重新渲染来源历史");
+  assert.match(input.placeholder, /重试/);
+});
+
+test("旧 SSE resync 在切换代次变化后不重连，也不覆盖失败目标状态", async (t) => {
+  const harness = createMissionChatHarness();
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+  const es1 = harness.esInstances[harness.esInstances.length - 1];
+  harness.histories["sess-other"].lastSeq = 17;
+
+  harness.holdNextHistory("sess-mission");
+  es1.emit("resync", {});
+  await waitFor(() => harness.heldHistory.length === 1, "resync 历史请求未发出");
+  await harness.window.switchSession("sess-other");
+  harness.failNextMeta("sess-mission");
+  await harness.window.switchSession("sess-mission");
+  assert.match(input.placeholder, /重试/);
+  assert.match(harness.document.querySelector("#messages").textContent, /加载失败/);
+  const esCount = harness.esInstances.length;
+
+  harness.releaseHeldHistory("sess-mission");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(harness.esInstances.length, esCount, "旧 resync 不应新建 SSE 连接");
+  assert.ok(harness.esInstances.every((instance) =>
+    !instance.url.includes("sessionId=sess-mission&afterSeq=17")), "不得复用 B 的游标重连 A");
+  assert.match(harness.document.querySelector("#messages").textContent, /加载失败/);
+  assert.ok(!harness.document.querySelector("#messages").textContent.includes("mission-source-history"));
 });

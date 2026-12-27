@@ -8,6 +8,7 @@ const { test } = require("node:test");
 const { setTimeout: delay } = require("node:timers/promises");
 const { DatabaseSync } = require("node:sqlite");
 const { createMissionWorkflow } = require("../lib/mission-workflow");
+const { missionPrompt } = require("../lib/mission-routes");
 const { git, commit } = require("../lib/mission-git");
 
 function throwsStatus(fn, status, pattern) {
@@ -39,7 +40,10 @@ function fixture(t, runRole, options = {}) {
     storage,
     getRole: (id) => ["se", "dev"].includes(id) ? { id, name: id, cli: "test" } : undefined,
     openSession: (mission) => opened.add(mission.sessionId),
-    postEvent: (id, entry) => events.push({ id, ...entry }),
+    postEvent: (id, entry) => {
+      if (options.postEvent) return options.postEvent(id, entry, events);
+      events.push({ id, ...entry });
+    },
     runRole: (task) => runRole(workflow, task),
   });
   workflow = setup();
@@ -2100,4 +2104,365 @@ test("drafts and failed publishes do not consume mission numbers", async (t) => 
   const db = new DatabaseSync(fix.storage);
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM mission_number").get().count, 3);
   db.close();
+});
+
+test("human message resumes a blocked stage once with reason, worktree and recent context", async (t) => {
+  const stages = [];
+  let blockedOnce = false;
+  let resumedContext = null;
+  const firstText = "按方案 A 处理\n保留字面 @所有人";
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const info = workflow.info(task.runId);
+    stages.push({ stage: info.stage, cwd: task.cwd, tree: task.tree });
+    if (info.stage === "design" && !blockedOnce) {
+      blockedOnce = true;
+      workflow.report(task.runId, { requestId: "blocked-design", action: "blocked", summary: "需要人工确认方案" });
+      return { sessionId: "se-design-1" };
+    }
+    if (info.stage === "design") {
+      resumedContext = info;
+      workflow.report(task.runId, {
+        requestId: "resumed-design", action: "design", summary: "按人工意见完成设计", markdown: "# Plan\n\n" + info.recovery?.text,
+      });
+      return { sessionId: "se-design-2" };
+    }
+    throw new Error("unexpected stage " + info.stage);
+  });
+  const id = fix.mission.id;
+  const workflow = fix.workflow();
+  let mission = await waitFor(fix, id, (item) => item.execution === "blocked");
+  const sessionId = mission.sessionId;
+  assert.ok(sessionId);
+  assert.equal(mission.stage, "design");
+  assert.equal(mission.error, "需要人工确认方案");
+  const designTree = mission.paths.design;
+
+  const first = workflow.sendHumanMessage(sessionId, { text: firstText, requestId: "req-1" });
+  assert.equal(first.resumed, true);
+  assert.deepEqual(first.mentions, []);
+  assert.match(first.messageId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.equal(typeof first.timestamp, "number");
+  assert.ok(fix.events.some((entry) => entry.id === first.messageId && entry.text === firstText && entry.source === "human"));
+  assert.ok(fix.events.some((entry) => entry.text.includes("人工恢复") && entry.text.includes("重新排队")));
+
+  mission = workflow.get(id);
+  assert.equal(mission.stage, "design");
+  assert.equal(mission.execution, "queued");
+  assert.equal(mission.attempts, 0);
+  assert.equal(mission.error, "需要人工确认方案");
+  assert.equal(mission.recovery.messageId, first.messageId);
+  assert.equal(mission.recovery.blockedReason, "需要人工确认方案");
+  assert.equal(mission.recovery.text, firstText);
+  const humanHistory = mission.history.find((entry) => entry.id === first.messageId);
+  assert.equal(humanHistory.source, "human");
+  assert.equal(humanHistory.text, firstText);
+  assert.equal(humanHistory.stage, "design");
+  assert.equal(mission.humanMessages[0].requestId, "req-1");
+
+  const historyLength = mission.history.length;
+  assert.deepEqual(workflow.sendHumanMessage(sessionId, { text: firstText, requestId: "req-1" }), first);
+  assert.equal(workflow.get(id).history.length, historyLength);
+  throwsStatus(() => workflow.sendHumanMessage(sessionId, { text: "不同内容", requestId: "req-1" }), 409);
+  assert.equal(workflow.get(id).history.length, historyLength);
+
+  const extras = ["补充一", "补充二", "补充三", "补充四", "补充五"];
+  for (const [index, text] of extras.entries()) {
+    const receipt = workflow.sendHumanMessage(sessionId, { text, requestId: "req-" + (index + 2) });
+    assert.equal(receipt.resumed, false);
+    assert.deepEqual(receipt.mentions, []);
+  }
+  assert.equal(workflow.get(id).execution, "queued");
+  assert.equal(workflow.get(id).humanMessages.length, 6);
+  assert.equal(workflow.get(id).history.length, historyLength + extras.length);
+
+  const restored = fix.reload();
+  assert.equal(restored.get(id).recovery.messageId, first.messageId);
+  assert.equal(restored.get(id).humanMessages.length, 6);
+  assert.deepEqual(restored.sendHumanMessage(sessionId, { text: firstText, requestId: "req-1" }), first);
+  assert.equal(restored.get(id).history.length, historyLength + extras.length);
+
+  mission = await waitFor(fix, id, (item) => item.status === "待方案评审");
+  assert.equal(stages.length, 2);
+  assert.equal(stages[1].stage, "design");
+  assert.equal(stages[1].cwd, stages[0].cwd);
+  assert.equal(stages[1].tree, stages[0].tree);
+  assert.equal(mission.paths.design, designTree);
+  assert.equal(resumedContext.previousAttempt, "需要人工确认方案");
+  assert.equal(resumedContext.recovery.blockedReason, "需要人工确认方案");
+  assert.equal(resumedContext.recovery.messageId, first.messageId);
+  assert.equal(resumedContext.recovery.text, firstText);
+  assert.equal(resumedContext.humanMessages.length, 5);
+  assert.deepEqual(resumedContext.humanMessages.map((entry) => entry.text), extras);
+  assert.ok(resumedContext.humanMessages.every((entry) =>
+    entry.stage === "design" && typeof entry.timestamp === "number"));
+  const prompt = missionPrompt(resumedContext);
+  assert.match(prompt, /需要人工确认方案/);
+  assert.match(prompt, new RegExp(firstText.split("\n")[0]));
+  assert.match(prompt, /design/);
+  assert.match(prompt, /原阻塞原因/);
+  const cappedPrompt = missionPrompt({
+    ...resumedContext,
+    recovery: null,
+    humanMessages: Array.from({ length: 6 }, (_, index) => ({
+      text: "note-" + index, timestamp: 1000 + index, stage: "design",
+    })),
+  });
+  assert.doesNotMatch(cappedPrompt, /note-0/);
+  assert.match(cappedPrompt, /note-5/);
+
+  const review = mission.reviews.at(-1);
+  restored.decide(id, review.id, { decision: "pass" });
+  const next = restored.get(id);
+  assert.equal(next.stage, "development");
+  assert.equal(next.recovery, undefined);
+  assert.equal(next.humanMessages.length, 6);
+});
+
+test("human message during blocked role finishing keeps active and dispatches once after finish", async (t) => {
+  const stages = [];
+  let releaseFinish;
+  const finishGate = new Promise((resolve) => { releaseFinish = resolve; });
+  let blockedOnce = false;
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const info = workflow.info(task.runId);
+    stages.push({ stage: info.stage, cwd: task.cwd });
+    if (info.stage === "design" && !blockedOnce) {
+      blockedOnce = true;
+      workflow.report(task.runId, { requestId: "blocked-finishing", action: "blocked", summary: "等待处理意见" });
+      await finishGate;
+      return { sessionId: "se-finishing-1" };
+    }
+    if (info.stage === "design") {
+      workflow.report(task.runId, { requestId: "done-after-finish", action: "design", summary: "done", markdown: "# Done" });
+      return { sessionId: "se-finishing-2" };
+    }
+    throw new Error("unexpected stage " + info.stage);
+  });
+  const id = fix.mission.id;
+  const workflow = fix.workflow();
+  const rawMission = () => {
+    const db = new DatabaseSync(fix.storage);
+    const row = db.prepare("SELECT data FROM mission WHERE id = ?").get(id);
+    db.close();
+    return JSON.parse(row.data);
+  };
+  const blocked = await waitFor(fix, id, (item) => item.execution === "blocked");
+  const activeBefore = rawMission().active;
+  assert.ok(activeBefore?.id);
+  assert.ok(activeBefore.reply);
+  assert.equal(stages.length, 1);
+
+  const receipt = workflow.sendHumanMessage(blocked.sessionId, { text: "完成收尾后再重新排队" });
+  assert.equal(receipt.resumed, true);
+  let mission = workflow.get(id);
+  assert.equal(mission.execution, "queued");
+  let raw = rawMission();
+  assert.equal(raw.active.id, activeBefore.id);
+  assert.deepEqual(raw.active.reply, activeBefore.reply);
+  assert.equal(mission.error, "等待处理意见");
+  assert.ok(fix.events.some((entry) => entry.id === receipt.messageId && entry.text === "完成收尾后再重新排队"));
+
+  workflow.scan();
+  workflow.scan();
+  await delay(10);
+  assert.equal(stages.length, 1);
+  assert.equal(rawMission().active.id, activeBefore.id);
+
+  releaseFinish();
+  mission = await waitFor(fix, id, (item) => item.status === "待方案评审");
+  assert.equal(stages.length, 2);
+  assert.equal(stages[1].stage, "design");
+  assert.equal(stages[1].cwd, stages[0].cwd);
+  raw = rawMission();
+  assert.equal(raw.active, null);
+  assert.equal(mission.humanMessages.length, 1);
+});
+
+test("human messages in review and paused states are saved without changing execution", async (t) => {
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const info = workflow.info(task.runId);
+    if (info.stage === "design") {
+      workflow.report(task.runId, { requestId: "design-ok", action: "design", summary: "plan", markdown: "# Plan" });
+      return { sessionId: "se-review" };
+    }
+    throw new Error("unexpected stage " + info.stage);
+  });
+  const id = fix.mission.id;
+  const workflow = fix.workflow();
+  const reviewMission = await waitFor(fix, id, (item) => item.status === "待方案评审");
+  assert.equal(reviewMission.execution, "review");
+
+  const reviewMessage = workflow.sendHumanMessage(reviewMission.sessionId, { text: "评审阶段备注", requestId: "review-note" });
+  assert.equal(reviewMessage.resumed, false);
+  let mission = workflow.get(id);
+  assert.equal(mission.status, "待方案评审");
+  assert.equal(mission.execution, "review");
+  assert.equal(mission.humanMessages.length, 1);
+  assert.ok(fix.events.some((entry) => entry.id === reviewMessage.messageId && entry.text === "评审阶段备注"));
+
+  workflow.decide(id, mission.reviews.at(-1).id, { decision: "pass" });
+  workflow.pause(id);
+  mission = workflow.get(id);
+  assert.equal(mission.execution, "paused");
+  assert.equal(mission.stage, "development");
+  const pausedMessage = workflow.sendHumanMessage(mission.sessionId, { text: "暂停期间留言", requestId: "paused-note" });
+  assert.equal(pausedMessage.resumed, false);
+  mission = workflow.get(id);
+  assert.equal(mission.execution, "paused");
+  assert.equal(mission.status, "待开发");
+  assert.equal(mission.humanMessages.length, 2);
+  assert.equal(mission.recovery, undefined);
+  assert.ok(fix.events.some((entry) => entry.id === pausedMessage.messageId && entry.text === "暂停期间留言"));
+
+  const restored = fix.reload();
+  assert.equal(restored.get(id).execution, "paused");
+  assert.equal(restored.get(id).humanMessages.length, 2);
+  assert.deepEqual(restored.sendHumanMessage(mission.sessionId, {
+    text: "暂停期间留言", requestId: "paused-note",
+  }), pausedMessage);
+});
+
+test("failed outbox delivery keeps the human message and scan retries it", async (t) => {
+  let blockedOnce = false;
+  let failHuman = true;
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const info = workflow.info(task.runId);
+    if (info.stage === "design" && !blockedOnce) {
+      blockedOnce = true;
+      workflow.report(task.runId, { requestId: "blocked-outbox", action: "blocked", summary: "等待人工消息" });
+      return { sessionId: "se-outbox-1" };
+    }
+    if (info.stage === "design") {
+      workflow.report(task.runId, { requestId: "resumed-outbox", action: "design", summary: "ok", markdown: "# OK" });
+      return { sessionId: "se-outbox-2" };
+    }
+    throw new Error("unexpected stage " + info.stage);
+  }, {
+    postEvent(_id, entry, events) {
+      if (failHuman && entry.source === "human") throw new Error("disk full");
+      events.push({ id: _id, ...entry });
+    },
+  });
+  const id = fix.mission.id;
+  const workflow = fix.workflow();
+  const rawMission = () => {
+    const db = new DatabaseSync(fix.storage);
+    const row = db.prepare("SELECT data FROM mission WHERE id = ?").get(id);
+    db.close();
+    return JSON.parse(row.data);
+  };
+  const blocked = await waitFor(fix, id, (item) => item.execution === "blocked");
+  const receipt = workflow.sendHumanMessage(blocked.sessionId, { text: "稍后重试投递", requestId: "outbox-1" });
+  assert.equal(receipt.resumed, true);
+  assert.ok(!fix.events.some((entry) => entry.id === receipt.messageId && entry.text === "稍后重试投递"));
+  assert.ok(!fix.events.some((entry) => entry.text.includes("人工恢复")));
+  assert.equal(rawMission().outbox[0].id, receipt.messageId);
+  assert.ok(rawMission().outbox.length >= 2);
+
+  failHuman = false;
+  await waitFor(fix, id, (item) => item.status === "待方案评审");
+  assert.ok(fix.events.some((entry) => entry.id === receipt.messageId && entry.text === "稍后重试投递"));
+  assert.ok(fix.events.some((entry) => entry.text.includes("人工恢复")));
+  assert.ok(!rawMission().outbox.some((entry) => entry.id === receipt.messageId));
+  assert.equal(rawMission().recovery.messageId, receipt.messageId);
+});
+
+test("scan retries failed outbox delivery while the role is still active and delivers once", async (t) => {
+  let releaseRun;
+  let failHuman = true;
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    await new Promise((resolve) => { releaseRun = resolve; });
+    workflow.report(task.runId, {
+      requestId: "active-outbox-design", action: "design", summary: "ok", markdown: "# OK",
+    });
+    return { sessionId: "se-active-outbox" };
+  }, {
+    postEvent(_id, entry, events) {
+      if (failHuman && entry.source === "human") throw new Error("temporary delivery failure");
+      events.push({ id: _id, ...entry });
+    },
+  });
+  const id = fix.mission.id;
+  const workflow = fix.workflow();
+  const rawMission = () => {
+    const db = new DatabaseSync(fix.storage);
+    const row = db.prepare("SELECT data FROM mission WHERE id = ?").get(id);
+    db.close();
+    return JSON.parse(row.data);
+  };
+  const running = await waitFor(fix, id, (item) =>
+    item.execution === "running" && typeof releaseRun === "function");
+  const receipt = workflow.sendHumanMessage(running.sessionId, {
+    text: "运行中人工消息", requestId: "active-outbox-msg",
+  });
+  assert.equal(receipt.resumed, false);
+  assert.ok(!fix.events.some((entry) => entry.id === receipt.messageId));
+  assert.ok(rawMission().outbox.some((entry) => entry.id === receipt.messageId));
+
+  failHuman = false;
+  workflow.scan();
+  workflow.scan();
+  const deliveries = fix.events.filter((entry) => entry.id === receipt.messageId);
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0].text, "运行中人工消息");
+  assert.ok(!rawMission().outbox.some((entry) => entry.id === receipt.messageId));
+
+  releaseRun();
+  await waitFor(fix, id, (item) => item.status === "待方案评审");
+});
+
+test("scan retries outbox while waiting for pre-restart live process and delivers once", async (t) => {
+  let keepAlive;
+  let failHuman = true;
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(process.pid, false);
+    await new Promise((resolve) => { keepAlive = resolve; });
+    return { sessionId: "se-old-process" };
+  }, {
+    postEvent(_id, entry, events) {
+      if (failHuman && entry.source === "human") throw new Error("temporary delivery failure");
+      events.push({ id: _id, ...entry });
+    },
+  });
+  const id = fix.mission.id;
+  const activeMission = await waitFor(fix, id, (item) =>
+    item.execution === "running" && typeof keepAlive === "function");
+  const restored = fix.reload();
+  const rawMission = () => {
+    const db = new DatabaseSync(fix.storage);
+    const row = db.prepare("SELECT data FROM mission WHERE id = ?").get(id);
+    db.close();
+    return JSON.parse(row.data);
+  };
+  const changed = rawMission();
+  changed.active.leaseUntil = Date.now() - 1000;
+  const db = new DatabaseSync(fix.storage);
+  db.prepare("UPDATE mission SET data = ? WHERE id = ?").run(JSON.stringify(changed), id);
+  db.close();
+
+  const receipt = restored.sendHumanMessage(activeMission.sessionId, {
+    text: "重开后人工消息", requestId: "remote-active-msg",
+  });
+  assert.equal(receipt.resumed, false);
+  assert.ok(!fix.events.some((entry) => entry.id === receipt.messageId));
+
+  restored.scan();
+  let raw = rawMission();
+  assert.equal(raw.active.unconfirmed, true);
+  assert.ok(raw.outbox.some((entry) => entry.id === receipt.messageId));
+
+  failHuman = false;
+  restored.scan();
+  restored.scan();
+  const deliveries = fix.events.filter((entry) => entry.id === receipt.messageId);
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0].text, "重开后人工消息");
+  assert.equal(fix.events.filter((entry) => entry.text?.includes("服务重启后原进程仍存活")).length, 1);
+  raw = rawMission();
+  assert.ok(!raw.outbox.some((entry) => entry.id === receipt.messageId));
 });
