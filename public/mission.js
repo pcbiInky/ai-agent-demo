@@ -1173,7 +1173,7 @@
       body.append(hint(mission.republishBlockedReason));
     }
     if (mission.execution === "blocked" && mission.sessionId) {
-      body.append(hint("阻塞时可在会话中发送处理意见，发送消息将重试当前阶段"));
+      body.append(hint("可在会话中向角色确认问题。准备继续后，在此点击重试。"));
     }
     if (reviewId) {
       const review = mission.reviews.find((item) => item.id === reviewId);

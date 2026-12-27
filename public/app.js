@@ -8,6 +8,8 @@ const state = {
   sessionMetaReady: false,
   sessionMetaSessionId: null,
   sessionMetaLoadFailed: false,
+  missionRoleIds: null, // Mission 会话配置的角色范围（ID 或展示名，来自会话元数据）
+  missionRoleDetails: null, // Mission 配置角色详情（即使角色已移出会话成员也可用于 @ 提示）
   sessionMembersReady: false,
   sessionMembersSessionId: null,
   sessionMembersLoadFailed: false,
@@ -59,6 +61,8 @@ const SESSION_READ_COUNTS_KEY = "sessionReadCountsV1";
 const SESSION_LIST_REFRESH_MS = 3000;
 const BOTTOM_THRESHOLD_PX = 40;
 let sessionSwitchToken = 0;
+// Mission @ 菜单打开时的触发位置快照：点击选项按打开菜单的开头 @ 替换，不受之后光标移动影响。
+let mentionTrigger = null;
 
 // 局域网 HTTP 页面可能不是安全上下文，crypto.randomUUID 不可用；提供等价 UUID 兜底
 function generateId() {
@@ -180,11 +184,15 @@ async function loadSessionMembers() {
   const loadToken = sessionSwitchToken;
   const wasReady = isSessionMembersReady(targetSessionId);
   let members = null;
+  let payloadScope = null;
+  let payloadRoleDetails = null;
   try {
     const res = await fetch(`/api/sessions/${targetSessionId}/members`);
     if (res && res.ok === false) throw new Error("加载会话成员失败");
     const data = await res.json();
     members = Array.isArray(data.members) ? data.members : [];
+    payloadScope = extractMissionRoleScope(data);
+    payloadRoleDetails = extractMissionRoleDetails(data);
   } catch {
     members = null;
   }
@@ -202,6 +210,8 @@ async function loadSessionMembers() {
   state.sessionMembersReady = true;
   state.sessionMembersSessionId = targetSessionId;
   state.sessionMembersLoadFailed = false;
+  if (Array.isArray(payloadScope)) state.missionRoleIds = payloadScope;
+  if (Array.isArray(payloadRoleDetails)) state.missionRoleDetails = payloadRoleDetails;
   renderSessionMeta();
   return true;
 }
@@ -261,14 +271,17 @@ async function loadSessionMeta() {
   const loadToken = sessionSwitchToken;
   const wasReady = isSessionMetaReady(targetSessionId);
   let session = null;
+  let payload = null;
   try {
     const res = await fetch(`/api/sessions/${targetSessionId}`);
     if (res && res.ok === false) throw new Error("加载会话元数据失败");
     const data = await res.json();
     if (!data || !data.session || typeof data.session !== "object") throw new Error("会话元数据无效");
     session = data.session;
+    payload = data;
   } catch {
     session = null;
+    payload = null;
   }
   // 异步响应可能晚于会话切换：只更新发起请求时对应的会话及切换代次，避免旧会话元数据覆盖当前会话。
   if (state.sessionId !== targetSessionId || loadToken !== sessionSwitchToken) return false;
@@ -285,6 +298,8 @@ async function loadSessionMeta() {
   state.sessionMetaReady = true;
   state.sessionMetaLoadFailed = false;
   state.sessionMetaCache[targetSessionId] = session;
+  state.missionRoleIds = extractMissionRoleScope(session) || extractMissionRoleScope(payload) || null;
+  state.missionRoleDetails = extractMissionRoleDetails(session) || extractMissionRoleDetails(payload) || null;
   renderSessionMeta();
   return true;
 }
@@ -311,12 +326,11 @@ function renderSessionMeta() {
     $sendBtn.disabled = !ready && !loadFailed;
     $input.placeholder = ready
       ? mission
-        ? "输入消息给 Mission 角色（阻塞时发送消息可重试当前阶段）"
+        ? "输入消息与 Mission 角色讨论"
         : "输入消息... (@ 召唤角色)"
       : loadFailed
         ? "会话加载失败，发送将重试加载"
         : "正在切换会话...";
-    if (ready && mission) $mentionHints?.classList.add("hidden");
   }
 }
 
@@ -755,6 +769,47 @@ function getSessionMemberNames() {
   return state.sessionMembers.map(m => m.name);
 }
 
+function extractMissionRoleScope(source) {
+  if (!source || typeof source !== "object") return null;
+  const candidates = [
+    source.missionRoles,
+    source.missionRoleIds,
+    source.mission?.roles,
+    source.mission?.roleIds,
+    source.roles,
+  ];
+  for (const candidate of candidates) {
+    let values = [];
+    if (Array.isArray(candidate)) values = candidate;
+    else if (candidate && typeof candidate === "object") values = Object.values(candidate);
+    const normalized = values.map((entry) => {
+      if (typeof entry === "string") return entry;
+      if (entry && typeof entry === "object") return entry.id || entry.name || entry.roleId || "";
+      return "";
+    }).filter(Boolean);
+    if (normalized.length) return [...new Set(normalized)];
+  }
+  return null;
+}
+
+function extractMissionRoleDetails(source) {
+  if (!source || typeof source !== "object") return null;
+  const candidates = [
+    source.missionRoleMembers,
+    source.missionMembers,
+    source.mission?.roleMembers,
+  ];
+  for (const candidate of candidates) {
+    if (!Array.isArray(candidate) || candidate.length === 0) continue;
+    const details = candidate.map((entry) => {
+      if (typeof entry === "string") return { id: entry, name: entry };
+      return entry && typeof entry === "object" ? entry : null;
+    }).filter((entry) => entry && (entry.id || entry.name));
+    if (details.length) return details;
+  }
+  return null;
+}
+
 /**
  * 判断角色是否在当前会话成员中
  */
@@ -897,14 +952,19 @@ function connectSSE() {
   es.addEventListener("abort", (e) => {
     const data = JSON.parse(e.data);
     setCharStatus(data.character, "online");
-    // 找到所有该角色正在 thinking 的元素，标记为已终止
-    const els = document.querySelectorAll(`[id^="thinking-${data.character}-"]`);
-    for (const el of els) {
-      if (el.dataset.archived) continue;
-      const abortedMsgId = el.id.replace(`thinking-${data.character}-`, "");
-      finalizeThinking(data.character, abortedMsgId, "error");
-      // 被终止的轮次没有回复：已记录的文件修改目录挂到归档的过程记录上
-      renderFileDiffDirectoryIntoThinking(data.character, abortedMsgId);
+    if (data.messageId) {
+      finalizeThinking(data.character, data.messageId, "error");
+      renderFileDiffDirectoryIntoThinking(data.character, data.messageId);
+    } else {
+      // 找到所有该角色正在 thinking 的元素，标记为已终止
+      const els = document.querySelectorAll(`[id^="thinking-${data.character}-"]`);
+      for (const el of els) {
+        if (el.dataset.archived) continue;
+        const abortedMsgId = el.id.replace(`thinking-${data.character}-`, "");
+        finalizeThinking(data.character, abortedMsgId, "error");
+        // 被终止的轮次没有回复：已记录的文件修改目录挂到归档的过程记录上
+        renderFileDiffDirectoryIntoThinking(data.character, abortedMsgId);
+      }
     }
     appendSystemNotice(`${getDisplayName(data.character)} 的执行已被用户终止`);
     loadSessionList();
@@ -1099,7 +1159,6 @@ function handleMissionSendSuccess(pending, data) {
   }
   clearRetryHumanMessage(pending.sessionId, pending.requestId);
   if (!current) return;
-  if (data?.resumed === true) appendSystemNotice("当前阶段已重新排队");
   Promise.all([loadSessionMeta(), loadSessionList()]).catch(() => {});
 }
 
@@ -1645,7 +1704,7 @@ function showThinking(character, messageId, timestamp) {
   `;
   // 绑定终止按钮
   div.querySelector(".abort-btn").addEventListener("click", () => {
-    abortInvoke(character);
+    abortInvoke(character, messageId);
   });
   bindThinkingHeader(div);
   $messages.appendChild(div);
@@ -1797,12 +1856,16 @@ function attachThinkingToReply(character, messageId, replyEl) {
 }
 
 // ── 用户主动终止 AI 执行 ─────────────────────────────────
-async function abortInvoke(character) {
+async function abortInvoke(character, messageId = null) {
   try {
     const res = await fetch("/api/abort-invoke", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ browserSessionId: state.sessionId, character }),
+      body: JSON.stringify({
+        browserSessionId: state.sessionId,
+        character,
+        ...(messageId ? { messageId } : {}),
+      }),
     });
     const data = await res.json();
     if (!data.ok) console.warn("[abort]", data.error);
@@ -3679,6 +3742,8 @@ async function switchSession(id) {
   state.sessionMetaReady = false;
   state.sessionMetaSessionId = null;
   state.sessionMetaLoadFailed = false;
+  state.missionRoleIds = null;
+  state.missionRoleDetails = null;
   state.sessionMembersReady = false;
   state.sessionMembersSessionId = null;
   state.sessionMembersLoadFailed = false;
@@ -4063,27 +4128,54 @@ async function loadHistory(forSessionId = state.sessionId) {
 // ── @mention 提示 ─────────────────────────────────────────
 function setupMentionHints() {
   $mentionHints.innerHTML = "";
+  // 普通会话使用会话成员；Mission 直接使用配置范围内的可用角色，不依赖角色是否仍在会话成员中
+  let candidates = state.sessionMembers.filter((member) => !member.archived);
   if (isMissionSession()) {
-    $mentionHints.classList.add("hidden");
-    return;
+    if (Array.isArray(state.missionRoleDetails) && state.missionRoleDetails.length) {
+      candidates = state.missionRoleDetails.filter((member) => !member.archived);
+    } else if (Array.isArray(state.missionRoleIds) && state.missionRoleIds.length) {
+      const allowed = new Set(state.missionRoleIds);
+      candidates = candidates.filter((member) => allowed.has(member.id) || allowed.has(member.name));
+    }
   }
-  // 只显示当前会话成员
-  const memberNames = getSessionMemberNames();
+  const memberNames = [...new Set(candidates.map((member) => member.name).filter(Boolean))];
   for (const name of memberNames) {
     const chip = document.createElement("span");
     chip.className = `hint-chip ${getCharClass(name)}`;
     chip.textContent = `@${name}`;
     chip.addEventListener("click", () => {
-      const cursor = $input.selectionStart;
-      const before = $input.value.slice(0, cursor);
-      const after = $input.value.slice(cursor);
-      
-      if (before.endsWith("@")) {
+      const value = $input.value;
+      const cursor = Number.isInteger($input.selectionStart) ? $input.selectionStart : value.length;
+      const before = value.slice(0, cursor);
+      const after = value.slice(cursor);
+      const triggerAtCursor = before.endsWith("@");
+      const withoutTrigger = triggerAtCursor ? before.slice(0, -1) + after : value;
+      if (isMissionSession()) {
+        const storedTrigger = mentionTrigger
+          && mentionTrigger.sessionId === state.sessionId
+          && mentionTrigger.value === value
+          && value[mentionTrigger.index] === "@" ? mentionTrigger.index : -1;
+        // Mission 只按消息开头的 @ 路由：优先替换打开菜单时的开头 @（即使之后移动了光标），
+        // 其余情况仅在开头补目标，保留草稿正文（包括正文中已有的 @）。
+        if (storedTrigger >= 0) {
+          $input.value = value.slice(0, storedTrigger) + `@${name} ` + value.slice(storedTrigger + 1);
+        } else if (triggerAtCursor && before.slice(0, -1).trim() === "") {
+          $input.value = before.slice(0, -1) + `@${name} ` + after;
+        } else {
+          $input.value = withoutTrigger ? `@${name} ${withoutTrigger}` : `@${name} `;
+        }
+        mentionTrigger = null;
+        $input.focus();
+        $input.setSelectionRange($input.value.length, $input.value.length);
+        $mentionHints.classList.add("hidden");
+        return;
+      }
+      if (triggerAtCursor) {
         $input.value = before.slice(0, -1) + `@${name} ` + after;
       } else {
         $input.value = before + `@${name} ` + after;
       }
-      
+      mentionTrigger = null;
       $input.focus();
       $mentionHints.classList.add("hidden");
     });
@@ -4095,15 +4187,17 @@ function setupMentionHints() {
 function setupInput() {
   $input.addEventListener("input", () => {
     autoResize($input);
-    if (isMissionSession()) {
-      $mentionHints.classList.add("hidden");
-      return;
-    }
     const cursor = $input.selectionStart;
     const textBefore = $input.value.slice(0, cursor);
-    if (textBefore.endsWith("@")) {
+    const atSupportedPosition = !isMissionSession()
+      || (textBefore.endsWith("@") && textBefore.slice(0, -1).trim() === "");
+    if (atSupportedPosition && textBefore.endsWith("@")) {
+      mentionTrigger = isMissionSession()
+        ? { sessionId: state.sessionId, index: cursor - 1, value: $input.value }
+        : null;
       $mentionHints.classList.remove("hidden");
     } else {
+      mentionTrigger = null;
       $mentionHints.classList.add("hidden");
     }
   });

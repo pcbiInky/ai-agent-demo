@@ -41,10 +41,17 @@ function internalAuthHeaders() {
   return token ? { "x-internal-token": token } : {};
 }
 
+const DISCUSSION = process.env.PERMISSION_DISCUSSION === "1";
+
 const server = new McpServer({
   name: "permission",
   version: "1.0.0",
 });
+
+function registerTool(...args) {
+  if (DISCUSSION && args[0] !== "SendMessage") return;
+  server["tool"](...args);
+}
 
 // ── HTTP 权限请求（长轮询）──────────────────────────────────
 function requestPermission(toolName, input) {
@@ -206,7 +213,7 @@ function missionPath(requested) {
 // ── 工具注册 ────────────────────────────────────────────────
 
 // 1. Bash
-server.tool(
+registerTool(
   "Bash",
   "在系统 shell 中执行命令",
   {
@@ -246,7 +253,7 @@ server.tool(
 );
 
 // 2. Read
-server.tool(
+registerTool(
   "Read",
   "读取文件内容",
   {
@@ -267,7 +274,7 @@ server.tool(
 );
 
 // 3. Edit
-server.tool(
+registerTool(
   "Edit",
   "替换文件中的指定文本",
   {
@@ -297,7 +304,7 @@ server.tool(
 );
 
 // 4. Write
-server.tool(
+registerTool(
   "Write",
   "写入文件内容（覆盖）",
   {
@@ -316,7 +323,7 @@ server.tool(
 );
 
 // 5. Glob
-server.tool(
+registerTool(
   "Glob",
   "按模式搜索文件",
   {
@@ -332,7 +339,7 @@ server.tool(
 );
 
 // 6. Grep
-server.tool(
+registerTool(
   "Grep",
   "在文件内容中搜索正则表达式",
   {
@@ -399,7 +406,7 @@ function postWebSearch(body) {
   });
 }
 
-server.tool(
+registerTool(
   "WebSearch",
   "搜索网页",
   {
@@ -418,7 +425,7 @@ server.tool(
 );
 
 // 8. NotebookEdit
-server.tool(
+registerTool(
   "NotebookEdit",
   "编辑 Jupyter Notebook 单元格",
   {
@@ -457,7 +464,7 @@ server.tool(
 );
 
 // 9. SendMessage
-server.tool(
+registerTool(
   "SendMessage",
   "向当前聊天室发布消息，可通过 atTargets 显式召唤其他角色",
   {
@@ -541,12 +548,12 @@ function missionRequest(tool, input) {
   });
 }
 
-if (process.env.PERMISSION_MISSION_RUN) {
-  server.tool("MissionGet", "获取本次调用所属 Mission 的需求、阶段、产物和允许的操作", {
+if (process.env.PERMISSION_MISSION_RUN && !DISCUSSION) {
+  registerTool("MissionGet", "获取本次调用所属 Mission 的需求、阶段、产物和允许的操作", {
     missionId: z.string().optional(),
   }, (input) => missionRequest("MissionGet", input));
 
-  server.tool("MissionUpdateStatus", "提交当前阶段结果，服务端核验后推进 Mission", {
+  registerTool("MissionUpdateStatus", "提交当前阶段结果，服务端核验后推进 Mission", {
     requestId: z.string().min(1),
     action: z.enum(["design", "development", "acceptance", "commit", "merge", "blocked"]),
     summary: z.string().min(1),
