@@ -25,7 +25,7 @@ const {
   isWithinRoot,
 } = require("./lib/workspace-browser");
 const { createMissionWorkflow } = require("./lib/mission-workflow");
-const { registerMissionRoutes, missionPrompt } = require("./lib/mission-routes");
+const { registerMissionRoutes, missionPrompt, missionDiscussionPrompt } = require("./lib/mission-routes");
 const deepseekWebSearch = require("./lib/deepseek-web-search");
 
 const app = express();
@@ -220,6 +220,8 @@ const mcpSendCounts = new Map();
 // browserSessionId:character -> { depth, threadId, lineage }
 // 当前 invoke 的链路上下文：所在线程、当前深度，以及从主线到当前节点的角色路径
 const invokeChainCallers = new Map();
+// browserSessionId:character -> Mission 讨论上下文（仅讨论 invoke 执行期间存在）
+const invokeDiscussionContexts = new Map();
 // browserSessionId:character（当前 invoke 是否已成功使用过一次 SendMessage）
 const invokeSendGuards = new Set();
 // sessionId:parentCharacter -> queued child return events waiting to re-invoke parent
@@ -303,15 +305,20 @@ function clearActiveThinking(sessionId, character, messageId = null) {
 // ── 审批记录管理（一次性消费 + TTL）────────────────────────
 const APPROVAL_TTL_MS = 30_000; // 30 秒过期
 
+function normalizePermissionToolName(toolName) {
+  return String(toolName || "").replace(/^mcp__permission__/i, "");
+}
+
 function storeApproval(requestId, browserSessionId, character, toolName, replyToMessageId, input) {
+  const normalizedToolName = normalizePermissionToolName(toolName);
   approvedRequests.set(requestId, {
     browserSessionId,
     character,
-    toolName,
+    toolName: normalizedToolName,
     replyToMessageId,
     // WebSearch 额外绑定规范化 query：/api/web-search 执行前必须一致，
     // 避免用户批准 A 之后实际搜索 B
-    ...(toolName === "WebSearch" ? { query: deepseekWebSearch.normalizeQuery(input?.query) } : {}),
+    ...(normalizedToolName === "WebSearch" ? { query: deepseekWebSearch.normalizeQuery(input?.query) } : {}),
     expireAt: Date.now() + APPROVAL_TTL_MS,
   });
   // 自动清理过期记录
@@ -529,6 +536,25 @@ const missionWorkflow = process.getBuiltinModule?.("node:sqlite") && createMissi
   },
   postEvent(sessionId, entry) {
     if (readLogMessages(sessionId).some((message) => message.id === entry.id)) return;
+    if (entry.source === "discussion-error") {
+      const message = {
+        id: entry.id,
+        role: "error",
+        character: entry.character || entry.roleId,
+        error: entry.error,
+        replyTo: entry.replyTo || entry.messageId,
+        timestamp: entry.timestamp,
+        source: "mission-discussion",
+      };
+      appendToLog(sessionId, message);
+      emitSSE(sessionId, "error", {
+        character: message.character,
+        messageId: message.replyTo,
+        error: message.error,
+        timestamp: message.timestamp,
+      });
+      return;
+    }
     const human = entry.source === "human";
     const message = human
       ? { ...entry, role: "user", source: "human" }
@@ -548,6 +574,44 @@ const missionWorkflow = process.getBuiltinModule?.("node:sqlite") && createMissi
       });
     });
   },
+  runDiscussion(task) {
+    return new Promise((resolve, reject) => {
+      const role = task.role;
+      const prompt = () => {
+        const fresh = missionWorkflow.get(task.missionId);
+        if (missionEntryRevision(fresh) !== task.requirementRevision) {
+          const error = new Error("需求版本已更新，请按新版本提问");
+          error.code = "DISCUSSION_STALE_REVISION";
+          throw error;
+        }
+        const currentRole = roleStore.getRoleById(task.roleId);
+        if (!currentRole || currentRole.archived) {
+          const error = new Error("讨论目标角色已失效，请选择其他可用角色");
+          error.code = "DISCUSSION_TARGET_INVALID";
+          throw error;
+        }
+        return missionDiscussionPrompt(buildMissionDiscussionContext(fresh, task, currentRole));
+      };
+      enqueueInvoke(task.sessionId, role.cli, prompt, role.name, resolve, reject, {
+        discussion: {
+          missionId: task.missionId,
+          messageId: task.messageId,
+          roleId: task.roleId,
+          requirementRevision: task.requirementRevision,
+          stage: task.stage,
+          blockedReason: task.blockedReason,
+        },
+        externalSignal: task.signal,
+        skillDecision: buildSkillDecision(task.sessionId, `Mission 讨论：${task.context?.title || ""}`, role.name),
+        thinkingMessageId: task.messageId,
+      });
+    });
+  },
+  hasReply(sessionId, messageId) {
+    return readLogMessages(sessionId).some((message) =>
+      message && message.role === "assistant" && message.replyTo === messageId);
+  },
+  readMessages: readLogMessages,
 });
 
 if (missionWorkflow) {
@@ -612,6 +676,12 @@ app.post("/api/roles/:roleId/restore", async (req, res) => {
 });
 
 // ── API: 会话成员 ─────────────────────────────────────────
+function sessionMissionRoleDetails(sessionId) {
+  const ids = missionWorkflow?.sessionRoles?.(sessionId);
+  if (!Array.isArray(ids)) return null;
+  return ids.map((id) => roleStore.getRoleById(id)).filter(Boolean);
+}
+
 app.get("/api/sessions/:sessionId/members", (req, res) => {
   const memberIds = sessionStore.getSessionMembers(req.params.sessionId);
   const members = memberIds.map(id => roleStore.getRoleById(id)).filter(Boolean);
@@ -620,7 +690,13 @@ app.get("/api/sessions/:sessionId/members", (req, res) => {
     ...member,
     runtimeMetrics: sessionStore.getMemberRuntimeMetrics(req.params.sessionId, member.id) || null,
   }));
-  res.json({ members: membersWithMetrics });
+  const missionRoles = missionWorkflow?.sessionRoles?.(req.params.sessionId) || null;
+  const missionRoleMembers = sessionMissionRoleDetails(req.params.sessionId);
+  res.json({
+    members: membersWithMetrics,
+    ...(missionRoles && { missionRoles }),
+    ...(missionRoleMembers && { missionRoleMembers }),
+  });
 });
 
 app.post("/api/sessions/:sessionId/members/:roleId/invite", (req, res) => {
@@ -650,7 +726,17 @@ app.get("/api/sessions/:sessionId", (req, res) => {
   const session = sessionStore.getOrCreateSession(sessionId);
   const memberIds = sessionStore.getSessionMembers(sessionId);
   const members = memberIds.map(id => roleStore.getRoleById(id)).filter(Boolean);
-  res.json({ session: { ...withDisplayTitle(sessionId, session), missionManaged: missionWorkflow?.hasSession(sessionId) }, members });
+  const missionRoles = missionWorkflow?.sessionRoles?.(sessionId) || null;
+  const missionRoleMembers = sessionMissionRoleDetails(sessionId);
+  res.json({
+    session: {
+      ...withDisplayTitle(sessionId, session),
+      missionManaged: missionWorkflow?.hasSession(sessionId),
+      ...(missionRoles && { missionRoles }),
+      ...(missionRoleMembers && { missionRoleMembers }),
+    },
+    members,
+  });
 });
 
 app.patch("/api/sessions/:sessionId", (req, res) => {
@@ -819,6 +905,12 @@ app.post("/api/permission-request", (req, res) => {
   }
 
   const requestId = toolUseId; // 使用 tool_use_id 作为唯一标识
+  const normalizedToolName = normalizePermissionToolName(toolName);
+  const discussionContext = invokeDiscussionContexts.get(`${browserSessionId}:${character}`) || null;
+  if (discussionContext && normalizedToolName !== "SendMessage") {
+    console.log(`[权限拒绝] 讨论模式仅允许 SendMessage: ${character || "unknown"} → ${toolName} (${requestId})`);
+    return res.status(403).json({ behavior: "deny", message: "讨论模式仅允许回复所需的 SendMessage 工具" });
+  }
 
   // 查找当前角色正在思考的 messageId，用于前端精确定位 thinking 容器
   const thinkingMessageId = activeThinking.get(getActiveThinkingKey(browserSessionId, character))?.messageId ?? null;
@@ -830,7 +922,7 @@ app.post("/api/permission-request", (req, res) => {
     workingDirectory: sessionStore.readSession(browserSessionId)?.workingDirectory || "",
   };
 
-  if (shouldAutoAllowPermission(toolName, input, permContext)) {
+  if (shouldAutoAllowPermission(normalizedToolName, input, permContext)) {
     console.log(`[权限自动通过] ${toolName} (${requestId})`);
     // 存储审批记录（供 /api/mcp-send-message、/api/web-search 校验身份与输入）
     storeApproval(requestId, browserSessionId, character, toolName, thinkingMessageId, input);
@@ -1358,6 +1450,7 @@ function enqueueInvoke(browserSessionId, cli, prompt, character, onResult, onErr
     thinkingMessageId = null,
     thinkingThreadId = null,
     missionRun = null,
+    discussion = null,
     externalSignal = null,
   } = options;
   const roleConfig = getRoleConfig(character);
@@ -1376,6 +1469,14 @@ function enqueueInvoke(browserSessionId, cli, prompt, character, onResult, onErr
   const roleModel = fullRole?.model || model;
 
   const abortController = new AbortController();
+  abortController.meta = {
+    kind: discussion ? "discussion" : (missionRun ? "stage" : "normal"),
+    messageId: thinkingMessageId || null,
+    discussionMessageId: discussion?.messageId || null,
+    character,
+    roleId,
+    sessionId: browserSessionId,
+  };
   const abortExternal = () => abortController.abort();
   if (externalSignal?.aborted) abortExternal();
   else externalSignal?.addEventListener("abort", abortExternal, { once: true });
@@ -1402,8 +1503,11 @@ function enqueueInvoke(browserSessionId, cli, prompt, character, onResult, onErr
         err.invokeAborted = true;
         throw err;
       }
-      // 从落盘的 session-context 读取 provider sessionId
-      const cliSessionId = missionRun ? missionRun.previousSession : sessionStore.getProviderSessionId(browserSessionId, roleId);
+      // 讨论调用不恢复阶段 provider session，也不写入阶段 contexts；通过近期聊天记录承接追问。
+      const cliSessionId = discussion
+        ? undefined
+        : (missionRun ? missionRun.previousSession : sessionStore.getProviderSessionId(browserSessionId, roleId));
+      const resolvedPrompt = typeof prompt === "function" ? prompt() : prompt;
       const sendCountBefore = getMcpSendCount(browserSessionId, character);
       resetInvokeSendGuard(browserSessionId, character);
       setActiveThinking(browserSessionId, character, thinkingMessageId, thinkingThreadId);
@@ -1414,14 +1518,20 @@ function enqueueInvoke(browserSessionId, cli, prompt, character, onResult, onErr
       } else {
         invokeChainCallers.delete(chainKey);
       }
+      if (discussion) {
+        invokeDiscussionContexts.set(chainKey, { ...discussion, character, roleId });
+      } else {
+        invokeDiscussionContexts.delete(chainKey);
+      }
       const workingDirectory = missionRun?.cwd || sessionStore.readSession(browserSessionId)?.workingDirectory || "";
-      const result = await invoke(cli, prompt, cliSessionId || undefined, {
+      const result = await invoke(cli, resolvedPrompt, cliSessionId || undefined, {
         browserSessionId,
         character,
         model: roleModel,
-        permissionServerPort: String(missionRun ? serverInstance.address()?.port || PORT : PORT),
+        permissionServerPort: String((missionRun || discussion) ? serverInstance.address()?.port || PORT : PORT),
         workingDirectory,
-        missionRun,
+        missionRun: discussion ? null : missionRun,
+        discussion,
         signal: abortController.signal,
         skillDecision,
         onRuntimeEvent: (runtimeEvent) => {
@@ -1447,8 +1557,8 @@ function enqueueInvoke(browserSessionId, cli, prompt, character, onResult, onErr
       });
       const sendCountAfter = getMcpSendCount(browserSessionId, character);
       result.usedMcpSendMessage = sendCountAfter > sendCountBefore;
-      // 落盘 provider sessionId
-      if (!missionRun) sessionStore.setProviderSessionId(browserSessionId, roleId, result.sessionId);
+      // 落盘 provider sessionId（讨论与阶段都不写入会话 provider session）
+      if (!missionRun && !discussion) sessionStore.setProviderSessionId(browserSessionId, roleId, result.sessionId);
       recordSkillTrace(browserSessionId, skillDecision, "ok");
       flushThinkingToLog(thinkingLogKey, { final: true });
       clearActiveThinking(browserSessionId, character, thinkingMessageId);
@@ -1472,7 +1582,10 @@ function enqueueInvoke(browserSessionId, cli, prompt, character, onResult, onErr
       externalSignal?.removeEventListener("abort", abortExternal);
       abortControllers.delete(abortController);
       if (abortControllers.size === 0) invokeAbortControllers.delete(key);
-      if (chainKey) invokeChainCallers.delete(chainKey);
+      if (chainKey) {
+        invokeChainCallers.delete(chainKey);
+        invokeDiscussionContexts.delete(chainKey);
+      }
     }
   });
 
@@ -1662,6 +1775,64 @@ function readLogMessages(sessionId) {
   } catch {
     return [];
   }
+}
+
+function missionEntryRevision(entry) {
+  return Number.isInteger(entry?.requirementRevision) && entry.requirementRevision > 1
+    ? entry.requirementRevision : (Number.isInteger(entry?.revision) && entry.revision > 1 ? entry.revision : 1);
+}
+
+function buildMissionDiscussionContext(mission, task, role) {
+  const revision = missionEntryRevision(mission);
+  const humanMessages = Array.isArray(mission.humanMessages) ? mission.humanMessages : [];
+  const sameRevision = humanMessages.filter((entry) => missionEntryRevision(entry) === revision);
+  const current = sameRevision.find((entry) => entry.id === task.messageId)
+    || humanMessages.find((entry) => entry.id === task.messageId)
+    || null;
+  const log = readLogMessages(mission.sessionId);
+  const recentQa = sameRevision.slice(-5).map((entry) => ({
+    id: entry.id,
+    text: entry.text,
+    timestamp: entry.timestamp,
+    stage: entry.stage,
+    blockedReason: entry.blockedReason ?? null,
+    roleId: entry.roleId || entry.targetRoleId || null,
+    replies: log
+      .filter((message) => message && message.role === "assistant" && message.replyTo === entry.id)
+      .map((message) => ({
+        id: message.id,
+        character: message.character,
+        text: message.text,
+        timestamp: message.timestamp,
+      })),
+  }));
+  return {
+    id: mission.id,
+    number: mission.number,
+    title: mission.title,
+    requirement: mission.requirement,
+    criteria: mission.criteria,
+    requirementRevision: revision,
+    sessionId: mission.sessionId,
+    status: mission.status,
+    stage: task.stage || mission.stage,
+    execution: mission.execution,
+    blockedReason: task.blockedReason ?? null,
+    error: mission.error || null,
+    roleId: task.roleId,
+    roleName: role.name,
+    message: {
+      id: task.messageId,
+      text: current?.text || "",
+      timestamp: current?.timestamp ?? Date.now(),
+      stage: task.stage || current?.stage || mission.stage,
+      blockedReason: task.blockedReason ?? current?.blockedReason ?? null,
+      revision,
+      roleId: task.roleId,
+      roleName: role.name,
+    },
+    recentQa,
+  };
 }
 
 // 客户端传来的 threadId 可能是上一轮遗留的旧线程：只有能用 replyTo 证实父子关系才沿用，
@@ -2070,12 +2241,17 @@ app.post("/api/mcp-send-message", (req, res) => {
   if (missionWorkflow?.hasSession(browserSessionId) && Array.isArray(atTargets) && atTargets.length) {
     return res.status(409).json({ error: "Mission 后续角色由工作流调度，atTargets 须为空" });
   }
+  if (missionWorkflow?.hasSession(browserSessionId)) {
+    const discussionStatus = missionWorkflow.discussionStatus?.(browserSessionId, replyToMessageId);
+    if (discussionStatus != null && discussionStatus !== "claimed") {
+      return res.status(409).json({ error: "讨论已结束或已取消，无法发送回复" });
+    }
+  }
   if (!consumeInvokeSendQuota(browserSessionId, character)) {
     return res.status(409).json({ error: "同一轮 invoke 只能成功发送一条消息；若首次发送失败，可根据错误原因修正后重试" });
   }
 
   try {
-    markMcpSend(browserSessionId, character);
     const messageId = crypto.randomUUID();
     const mcpTimestamp = Date.now();
 
@@ -2120,6 +2296,8 @@ app.post("/api/mcp-send-message", (req, res) => {
       ...(effectiveDepth > 0 && { depth: effectiveDepth }),
       ...(effectiveAiMentions.length > 0 && { aiMentions: effectiveAiMentions }),
     });
+    // 仅在回复成功写入聊天历史后计数：写盘失败时不能把本轮视为已回复。
+    markMcpSend(browserSessionId, character);
 
     emitSSE(browserSessionId, "reply", {
       character,
@@ -2151,7 +2329,7 @@ app.post("/api/mcp-send-message", (req, res) => {
 
 // ── API: 用户主动终止 AI 角色执行 ─────────────────────────
 app.post("/api/abort-invoke", (req, res) => {
-  const { browserSessionId, character } = req.body;
+  const { browserSessionId, character, messageId } = req.body;
   if (!browserSessionId || !character) {
     return res.status(400).json({ error: "缺少 browserSessionId 或 character" });
   }
@@ -2162,17 +2340,46 @@ app.post("/api/abort-invoke", (req, res) => {
   const roleId = roleConfig.id || character;
   const abortKey = `${browserSessionId}:${roleId}`;
   const controllers = invokeAbortControllers.get(abortKey);
+  const missionManaged = Boolean(missionWorkflow?.hasSession(browserSessionId));
+  if (missionManaged && (typeof messageId !== "string" || !messageId.trim())) {
+    return res.status(400).json({ error: "Mission 终止请求须指定 messageId" });
+  }
   if (!controllers || controllers.size === 0) {
+    if (missionManaged) {
+      return res.status(409).json({ error: "终止请求与当前消息不匹配" });
+    }
     return res.json({ ok: true, aborted: false, reason: "该角色当前没有活跃的 invoke" });
   }
-  missionWorkflow?.pauseSession(browserSessionId);
-  // 终止对该 key 下所有实例生效：正在执行的 + 排队中的
-  for (const controller of controllers) controller.abort();
-  console.log(`[用户终止] ${character} (${abortKey})，共 ${controllers.size} 个 invoke 实例`);
-  clearActiveThinking(browserSessionId, character);
+  let targets = [...controllers];
+  if (missionManaged) {
+    targets = targets.filter((controller) =>
+      controller.meta?.messageId === messageId || controller.meta?.discussionMessageId === messageId);
+    if (targets.length === 0) {
+      return res.status(409).json({ error: "终止请求与当前消息不匹配" });
+    }
+  }
+  const kinds = new Set(targets.map((controller) => controller.meta?.kind || "normal"));
+  const discussionOnly = missionManaged && kinds.size === 1 && kinds.has("discussion");
+  if (missionManaged) {
+    for (const controller of targets) {
+      if (controller.meta?.kind === "discussion") {
+        const targetMessageId = controller.meta.discussionMessageId || controller.meta.messageId;
+        missionWorkflow?.cancelDiscussion(browserSessionId, targetMessageId);
+      }
+    }
+    if (!discussionOnly) missionWorkflow?.pauseSession(browserSessionId);
+  }
+  // 终止对准当前调用（有 messageId 时只命中该父消息对应的 invoke）；普通会话仍终止该 key 下全部实例
+  for (const controller of targets) controller.abort();
+  console.log(`[用户终止] ${character} (${abortKey})，共 ${targets.length} 个 invoke 实例`);
+  const active = activeThinking.get(getActiveThinkingKey(browserSessionId, character));
+  if (!missionManaged || targets.some((controller) => controller.meta?.messageId === active?.messageId)) {
+    clearActiveThinking(browserSessionId, character);
+  }
   // 任务终止时一并清理该角色待审批的权限请求，前端待审批标识随之消失
   for (const [requestId, pending] of pendingPermissions) {
     if (pending.browserSessionId !== browserSessionId || pending.character !== character) continue;
+    if (missionManaged && pending.messageId !== messageId) continue;
     clearTimeout(pending.timer);
     pendingPermissions.delete(requestId);
     updatePermissionInLog(browserSessionId, requestId, {
@@ -2187,8 +2394,19 @@ app.post("/api/abort-invoke", (req, res) => {
     });
     pending.resolve({ behavior: "deny", message: "任务已被终止" });
   }
-  emitSSE(browserSessionId, "abort", { character });
-  res.json({ ok: true, aborted: true });
+  if (missionManaged) {
+    // 使该消息尚未消费的回复许可失效，避免终止后迟到的 SendMessage 写入历史。
+    for (const [requestId, approval] of approvedRequests) {
+      if (approval.browserSessionId !== browserSessionId || approval.character !== character) continue;
+      if (approval.replyToMessageId !== messageId) continue;
+      approvedRequests.delete(requestId);
+    }
+  }
+  emitSSE(browserSessionId, "abort", {
+    character,
+    ...(missionManaged ? { messageId } : {}),
+  });
+  res.json({ ok: true, aborted: true, ...(discussionOnly ? { discussion: true } : {}) });
 });
 
 // ── Skill API（只读）────────────────────────────────────────
@@ -2294,6 +2512,7 @@ module.exports = {
     pendingPermissions,
     storeApproval,
     invokeChainCallers,
+    invokeDiscussionContexts,
     invokeQueues,
     enqueueInvoke,
     emitSSE,

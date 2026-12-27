@@ -943,7 +943,8 @@ test("Mission 详情在已有会话阻塞时提示可在会话中发送处理意
   await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "已有会话阻塞",
     "阻塞 Mission 详情未打开");
   const text = harness.document.querySelector("#mission-body").textContent;
-  assert.match(text, /会话.*处理意见/);
+  assert.match(text, /可在会话中向角色确认问题。准备继续后，在此点击重试。/);
+  assert.doesNotMatch(text, /发送消息将重试当前阶段/);
   assert.ok([...harness.document.querySelectorAll("#mission-body button")].some((node) => node.textContent === "打开会话"));
   assert.ok([...harness.document.querySelectorAll("#mission-body button")].some((node) => node.textContent === "重试"));
 
@@ -956,7 +957,7 @@ test("Mission 详情在已有会话阻塞时提示可在会话中发送处理意
   assert.ok([...harness.document.querySelectorAll("#mission-body button")].some((node) => node.textContent === "修改目标"));
 });
 
-function createMissionChatHarness() {
+function createMissionChatHarness(options = {}) {
   const roles = { Architect: { cli: "codex", id: "role-a", archived: false, model: "m" } };
   const histories = {
     "sess-mission": {
@@ -974,14 +975,17 @@ function createMissionChatHarness() {
     },
   };
   const metas = {
-    "sess-mission": { title: "Mission", displayTitle: "Mission", workingDirectory: "/repo", missionManaged: true },
+    "sess-mission": {
+      title: "Mission", displayTitle: "Mission", workingDirectory: "/repo", missionManaged: true,
+      ...(options.missionMeta || {}),
+    },
     "sess-other": { title: "Other", displayTitle: "Other", workingDirectory: "/repo", missionManaged: false },
     "sess-fresh-mission": {
       title: "Fresh Mission", displayTitle: "Fresh Mission", workingDirectory: "/repo", missionManaged: true,
     },
   };
   const membersBySession = {
-    "sess-mission": [],
+    "sess-mission": options.missionMembers || [],
     "sess-other": [{ id: "role-a", name: "Architect", cli: "codex", model: "m" }],
     "sess-fresh-mission": [],
   };
@@ -1147,6 +1151,114 @@ function createMissionChatHarness() {
     close() { dom.window.close(); },
   };
 }
+
+test("Mission @ 提示只展示 Mission 配置且未归档的角色", async (t) => {
+  const harness = createMissionChatHarness({
+    missionMeta: { missionRoles: ["role-a"] },
+    missionMembers: [
+      { id: "role-a", name: "Architect", cli: "codex", model: "m", archived: false },
+      { id: "role-extra", name: "Outsider", cli: "codex", model: "m", archived: false },
+      { id: "role-archived", name: "Archived", cli: "codex", model: "m", archived: true },
+    ],
+  });
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+  input.value = "@";
+  input.dispatchEvent(new harness.window.Event("input", { bubbles: true }));
+  await waitFor(() => harness.document.querySelectorAll("#mention-hints .hint-chip").length > 0,
+    "Mission @ 提示未渲染");
+  assert.deepEqual([...harness.document.querySelectorAll("#mention-hints .hint-chip")].map((chip) => chip.textContent),
+    ["@Architect"]);
+  assert.equal(harness.document.querySelector("#mention-hints").classList.contains("hidden"), false);
+});
+
+test("Mission @ 提示直接使用 Mission 配置角色，角色移出会话成员后仍然可选", async (t) => {
+  const harness = createMissionChatHarness({
+    missionMeta: {
+      missionRoles: ["role-a"],
+      missionRoleMembers: [
+        { id: "role-a", name: "Architect", cli: "codex", model: "m", archived: false },
+        { id: "role-archived", name: "Archived", cli: "codex", model: "m", archived: true },
+      ],
+    },
+    missionMembers: [],
+  });
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+  input.value = "请解释 @";
+  input.dispatchEvent(new harness.window.Event("input", { bubbles: true }));
+  await waitFor(() => harness.document.querySelectorAll("#mention-hints .hint-chip").length > 0,
+    "Mission 配置角色 @ 提示未渲染");
+  assert.deepEqual([...harness.document.querySelectorAll("#mention-hints .hint-chip")].map((chip) => chip.textContent),
+    ["@Architect"]);
+});
+
+test("Mission @ 提示只在消息开头出现，点击选项会把目标放到开头", async (t) => {
+  const architect = { id: "role-a", name: "Architect", cli: "codex", model: "m", archived: false };
+  const developer = { id: "role-d", name: "Developer", cli: "codex", model: "m", archived: false };
+  const harness = createMissionChatHarness({
+    missionMeta: { missionRoleMembers: [architect, developer] },
+    missionMembers: [architect, developer],
+  });
+  t.after(() => harness.close());
+  await harness.boot();
+  const input = harness.input();
+  const hints = harness.document.querySelector("#mention-hints");
+  input.value = "请解释 @";
+  input.dispatchEvent(new harness.window.Event("input", { bubbles: true }));
+  assert.equal(hints.classList.contains("hidden"), true, "正文中间的 @ 不应展示 Mission 选项");
+  input.value = "@";
+  input.dispatchEvent(new harness.window.Event("input", { bubbles: true }));
+  assert.equal(hints.classList.contains("hidden"), false);
+  const developerChip = [...hints.querySelectorAll(".hint-chip")].find((chip) => chip.textContent === "@Developer");
+  assert.ok(developerChip, "缺少 Developer 选项");
+  developerChip.click();
+  assert.equal(input.value, "@Developer ");
+  input.value += "请解释";
+  const sending = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 1, "Mission 消息未发出");
+  assert.equal(harness.chatRequests[0].text, "@Developer 请解释");
+  harness.resolveChat({ messageId: "mention-target-id", timestamp: 8001, mentions: [], resumed: false });
+  await sending;
+
+  input.value = "请解释阻塞原因";
+  input.focus();
+  input.setSelectionRange(0, 0);
+  input.value = "@" + input.value;
+  input.setSelectionRange(1, 1);
+  input.dispatchEvent(new harness.window.Event("input", { bubbles: true }));
+  assert.equal(hints.classList.contains("hidden"), false);
+  [...hints.querySelectorAll(".hint-chip")].find((chip) => chip.textContent === "@Developer").click();
+  assert.equal(input.value, "@Developer 请解释阻塞原因");
+  const draftSend = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 2, "已有草稿的 Mission 消息未发出");
+  assert.equal(harness.chatRequests[1].text, "@Developer 请解释阻塞原因");
+  harness.resolveChat({ messageId: "mention-draft-id", timestamp: 8002, mentions: [], resumed: false });
+  await draftSend;
+
+  input.value = "说明 @ 结尾";
+  input.setSelectionRange(0, 0);
+  [...hints.querySelectorAll(".hint-chip")].find((chip) => chip.textContent === "@Developer").click();
+  assert.equal(input.value, "@Developer 说明 @ 结尾");
+
+  input.value = "请解释阻塞原因 @";
+  input.focus();
+  input.setSelectionRange(0, 0);
+  input.value = "@" + input.value;
+  input.setSelectionRange(1, 1);
+  input.dispatchEvent(new harness.window.Event("input", { bubbles: true }));
+  assert.equal(hints.classList.contains("hidden"), false);
+  input.setSelectionRange(input.value.length, input.value.length);
+  [...hints.querySelectorAll(".hint-chip")].find((chip) => chip.textContent === "@Developer").click();
+  assert.equal(input.value, "@Developer 请解释阻塞原因 @");
+  const movedCursorSend = harness.window.sendMessage();
+  await waitFor(() => harness.chatRequests.length === 3, "移动光标后的 Mission 消息未发出");
+  assert.equal(harness.chatRequests[2].text, "@Developer 请解释阻塞原因 @");
+  harness.resolveChat({ messageId: "mention-moved-id", timestamp: 8003, mentions: [], resumed: false });
+  await movedCursorSend;
+});
 
 test("Mission 会话按 requestId 关联待发消息并按服务端消息 ID 去重", async (t) => {
   const harness = createMissionChatHarness();
@@ -1352,7 +1464,7 @@ test("切换会话目标元数据就绪前不接受发送，两个切换方向�
   harness.releaseHeldMeta("sess-mission");
   await switchingToMission;
   assert.equal(input.disabled, false);
-  assert.match(input.placeholder, /阻塞时发送消息可重试当前阶段/);
+  assert.equal(input.placeholder, "输入消息与 Mission 角色讨论");
 
   input.value = "@所有人 原样保存";
   const missionSend = harness.window.sendMessage();
@@ -1518,7 +1630,7 @@ test("元数据失败后重试发送会恢复目标历史与 SSE 连接", async 
   assert.equal(typeof harness.chatRequests[0].requestId, "string");
   harness.resolveChat({ messageId: "retry-history-id", timestamp: 5003, mentions: [], resumed: true });
   await sending;
-  assert.match(harness.document.querySelector("#messages").textContent, /当前阶段已重新排队/);
+  assert.doesNotMatch(harness.document.querySelector("#messages").textContent, /当前阶段已重新排队/);
 });
 
 test("首次切入未缓存 Mission 后快速切走不会把普通会话草稿存成 Mission 草稿", async (t) => {
@@ -1605,14 +1717,14 @@ test("A→B→A 后首次加载的旧元数据 503 不覆盖已就绪的 A 会�
   await waitFor(() => harness.document.querySelector("#messages").textContent.includes("fresh mission history"),
     "第二次加载 Mission 历史未显示");
   assert.equal(input.disabled, false);
-  assert.match(input.placeholder, /阻塞时发送消息可重试当前阶段/);
+  assert.equal(input.placeholder, "输入消息与 Mission 角色讨论");
 
   harness.failHeldMeta("sess-fresh-mission", 503);
   await firstOpen;
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(harness.document.querySelector("#chat-title-text").textContent, "Fresh Mission");
   assert.equal(input.disabled, false);
-  assert.match(input.placeholder, /阻塞时发送消息可重试当前阶段/);
+  assert.equal(input.placeholder, "输入消息与 Mission 角色讨论");
   assert.doesNotMatch(input.placeholder, /加载失败/);
 
   input.value = "@所有人 保留";

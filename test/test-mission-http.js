@@ -872,4 +872,154 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   const republishDone = await waitMission(republishOriginal.id, (mission) => mission.execution === "done");
   assert.equal(republishDone.status, "已完成");
   assert.equal(republishDone.requirementRevision, 2);
+
+  // ── Mission 讨论：阻塞期间可连续追问、终止讨论不影响阻塞、重试继续阶段流程 ──
+  git(repo, ["branch", "discuss-target", "main"]);
+  process.env.MISSION_FIXTURE_BLOCK_ONCE_DIR = temp;
+  const discussionMission = await json("/api/missions", "POST", {
+    title: "Discussion HTTP demo",
+    requirement: "Change tracked.txt",
+    criteria: "Target contains delivered",
+    directory: repo,
+    branch: "discuss-target",
+  });
+  const discussionRoute = "/api/missions/" + discussionMission.id;
+  const blockedDiscussion = await waitUntil(async () => {
+    const mission = await json(discussionRoute);
+    if (mission.sessionId) sessionIds.add(mission.sessionId);
+    return mission.execution === "blocked" ? mission : null;
+  }, "discussion mission did not block");
+  const discussionSession = blockedDiscussion.sessionId;
+  assert.ok(discussionSession);
+  assert.equal(blockedDiscussion.stage, "design");
+  assert.equal(blockedDiscussion.error, "Fixture blocked");
+  const sessionDetail = await json("/api/sessions/" + encodeURIComponent(discussionSession));
+  assert.deepEqual(sessionDetail.session.missionRoles, [codex.id]);
+  assert.ok(sessionDetail.session.missionRoleMembers.some((role) =>
+    role.id === codex.id && role.name === codex.name && !role.archived));
+  await json("/api/sessions/" + encodeURIComponent(discussionSession) + "/members/" + encodeURIComponent(codex.id), "DELETE");
+  const sessionWithoutMember = await json("/api/sessions/" + encodeURIComponent(discussionSession));
+  assert.ok(sessionWithoutMember.session.missionRoleMembers.some((role) =>
+    role.id === codex.id && role.name === codex.name && !role.archived));
+  await delay(250);
+  const missionState = async () => {
+    const mission = await json(discussionRoute);
+    return {
+      execution: mission.execution, status: mission.status, stage: mission.stage,
+      error: mission.error, attempts: mission.attempts, nextAt: mission.nextAt, updatedAt: mission.updatedAt,
+    };
+  };
+  const stateBeforeDiscussion = await missionState();
+  const discussionHistory = () => json("/api/history?sessionId=" + encodeURIComponent(discussionSession));
+  async function waitDiscussionReply(messageId, pattern) {
+    return waitUntil(async () => {
+      const history = await discussionHistory();
+      const reply = history.messages.find((message) =>
+        message.role === "assistant" && message.replyTo === messageId && pattern.test(message.text || ""));
+      return reply ? { history, reply } : null;
+    }, "discussion reply missing for " + messageId, 12000);
+  }
+  const firstQuestion = await json("/api/chat", "POST", {
+    sessionId: discussionSession, text: "第一个问题", requestId: "discuss-http-1",
+  });
+  assert.equal(firstQuestion.resumed, false);
+  assert.deepEqual(firstQuestion.mentions, []);
+  const firstReply = await waitDiscussionReply(firstQuestion.messageId, /讨论回复（design·Fixture blocked）：第一个问题/);
+  assert.equal(firstReply.reply.character, codex.name);
+  assert.deepEqual(await missionState(), stateBeforeDiscussion);
+  const duplicateQuestion = await json("/api/chat", "POST", {
+    sessionId: discussionSession, text: "第一个问题", requestId: "discuss-http-1",
+  });
+  assert.deepEqual(duplicateQuestion, firstQuestion);
+  const conflictQuestion = await request("/api/chat", "POST", {
+    sessionId: discussionSession, text: "不同内容", requestId: "discuss-http-1",
+  });
+  assert.equal(conflictQuestion.status, 409);
+  await delay(150);
+  const afterDuplicate = await discussionHistory();
+  assert.equal(afterDuplicate.messages.filter((message) => message.role === "user" && message.id === firstQuestion.messageId).length, 1);
+  assert.equal(afterDuplicate.messages.filter((message) => message.role === "assistant" && message.replyTo === firstQuestion.messageId).length, 1);
+
+  const secondQuestion = await json("/api/chat", "POST", {
+    sessionId: discussionSession, text: `@${codex.name} 第二个问题`, requestId: "discuss-http-2",
+  });
+  const secondReply = await waitDiscussionReply(secondQuestion.messageId, /含历史:第一个问题.*第二个问题/);
+  assert.equal(secondReply.reply.character, codex.name);
+  assert.deepEqual(await missionState(), stateBeforeDiscussion);
+
+  const waitQuestion = await json("/api/chat", "POST", {
+    sessionId: discussionSession, text: "[wait] 讨论中终止", requestId: "discuss-http-wait",
+  });
+  await waitUntil(async () => {
+    const history = await discussionHistory();
+    return history.activeThinking.some((entry) => entry.messageId === waitQuestion.messageId);
+  }, "wait discussion did not start", 8000);
+  const mismatchedAbort = await request("/api/abort-invoke", "POST", {
+    browserSessionId: discussionSession, character: codex.name, messageId: "stale-parent",
+  });
+  assert.equal(mismatchedAbort.status, 409);
+  const missingMessageAbort = await request("/api/abort-invoke", "POST", {
+    browserSessionId: discussionSession, character: codex.name,
+  });
+  assert.equal(missingMessageAbort.status, 400);
+  const stillWaitHistory = await discussionHistory();
+  assert.ok(stillWaitHistory.activeThinking.some((entry) => entry.messageId === waitQuestion.messageId));
+  assert.deepEqual(await missionState(), stateBeforeDiscussion);
+  const raceApproval = await request("/api/permission-request", "POST", {
+    toolName: "SendMessage",
+    toolUseId: "discuss-race-approval",
+    input: { text: "迟到回复" },
+    browserSessionId: discussionSession,
+    character: codex.name,
+    timestamp: Date.now(),
+  });
+  assert.equal(raceApproval.status, 200);
+  assert.equal((await raceApproval.json()).behavior, "allow");
+  const aborted = await request("/api/abort-invoke", "POST", {
+    browserSessionId: discussionSession, character: codex.name, messageId: waitQuestion.messageId,
+  });
+  assert.equal(aborted.status, 200);
+  assert.equal((await aborted.json()).aborted, true);
+  await waitUntil(async () => {
+    const mission = await json(discussionRoute);
+    return (mission.discussions || []).find((entry) => entry.messageId === waitQuestion.messageId)?.status === "cancelled";
+  }, "discussion was not cancelled");
+  const lateReply = await request("/api/mcp-send-message", "POST", {
+    text: "迟到回复", atTargets: [], threadId: null, requestId: "discuss-race-approval",
+  });
+  assert.ok([403, 409].includes(lateReply.status), "终止后迟到的回复许可应失效");
+  assert.ok((await lateReply.json()).error);
+  const cancelledHistory = await discussionHistory();
+  assert.ok(!cancelledHistory.messages.some((message) => message.replyTo === waitQuestion.messageId));
+  assert.ok(!cancelledHistory.messages.some((message) => message.text === "迟到回复"));
+  assert.ok(cancelledHistory.messages.some((message) => message.role === "user" && message.id === waitQuestion.messageId));
+  assert.deepEqual(await missionState(), stateBeforeDiscussion);
+
+  const followQuestion = await json("/api/chat", "POST", {
+    sessionId: discussionSession, text: "终止后新问题", requestId: "discuss-http-3",
+  });
+  await waitDiscussionReply(followQuestion.messageId, /终止后新问题/);
+  assert.deepEqual(await missionState(), stateBeforeDiscussion);
+
+  const retriedDiscussion = await json(discussionRoute + "/retry", "POST", {});
+  assert.equal(retriedDiscussion.execution, "queued");
+  const reviewedDiscussion = await waitUntil(async () => {
+    const mission = await json(discussionRoute);
+    return mission.status === "待方案评审" ? mission : null;
+  }, "discussion mission did not advance after retry", 12000);
+  assert.equal(reviewedDiscussion.stage, "design");
+  assert.equal(reviewedDiscussion.reviews.length, 1);
+  assert.match(reviewedDiscussion.reviews[0].markdown, /终止后新问题/);
+  assert.equal(reviewedDiscussion.history.filter((entry) =>
+    String(entry.text || "").includes("派发阶段「设计中」")).length, 2);
+  assert.equal(reviewedDiscussion.humanMessages.length, 4);
+
+  const reviewQuestion = await json("/api/chat", "POST", {
+    sessionId: discussionSession, text: "评审阶段问题", requestId: "discuss-http-review",
+  });
+  await waitDiscussionReply(reviewQuestion.messageId, /评审阶段问题/);
+  const reviewMission = await json(discussionRoute);
+  assert.equal(reviewMission.execution, "review");
+  assert.equal(reviewMission.status, "待方案评审");
+  assert.equal(reviewMission.stage, "design");
 });

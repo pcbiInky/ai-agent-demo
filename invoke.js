@@ -349,16 +349,17 @@ function toTomlStringArray(values) {
   return `[${values.map((value) => toTomlString(value)).join(", ")}]`;
 }
 
-function buildPermissionEnv(permissionServerPort, browserSessionId, character = "", workingDirectory = "", missionRun) {
+function buildPermissionEnv(permissionServerPort, browserSessionId, character = "", workingDirectory = "", missionRun, discussion = false) {
   return {
     PERMISSION_SERVER_PORT: String(permissionServerPort),
     PERMISSION_BROWSER_SESSION: browserSessionId,
     PERMISSION_CHARACTER: character,
     PERMISSION_WORKING_DIRECTORY: workingDirectory,
-    ...(missionRun && {
+    ...(missionRun && !discussion && {
       PERMISSION_MISSION_RUN: missionRun.id,
       PERMISSION_MISSION_TREE: missionRun.tree,
     }),
+    ...(discussion && { PERMISSION_DISCUSSION: "1" }),
     // 门禁启用时的内部令牌（server.js 启动时写入 process.env），仅用于审批与回报路由
     PERMISSION_INTERNAL_TOKEN: process.env.PERMISSION_INTERNAL_TOKEN || "",
     // 服务实际监听的地址（绑定具体网卡或 ::1 时不是 127.0.0.1）
@@ -366,13 +367,13 @@ function buildPermissionEnv(permissionServerPort, browserSessionId, character = 
   };
 }
 
-function buildPermissionServerConfig(permissionServerPort, browserSessionId, character = "", workingDirectory = "", missionRun) {
+function buildPermissionServerConfig(permissionServerPort, browserSessionId, character = "", workingDirectory = "", missionRun, discussion = false) {
   return {
     type: "stdio",
     command: "node",
     args: [PERMISSION_SERVER_PATH],
     // Claude CLI 启动 MCP 子进程时不会自动把 invoke env 透传下去，这里必须显式声明。
-    env: buildPermissionEnv(permissionServerPort, browserSessionId, character, workingDirectory, missionRun),
+    env: buildPermissionEnv(permissionServerPort, browserSessionId, character, workingDirectory, missionRun, discussion),
   };
 }
 
@@ -413,7 +414,7 @@ function buildPerInvokePermissionOverrides(permissionConfig) {
     "-c", `mcp_servers.permission.env.PERMISSION_WORKING_DIRECTORY=${toTomlString(permissionConfig.env.PERMISSION_WORKING_DIRECTORY)}`,
     "-c", `mcp_servers.permission.env.PERMISSION_INTERNAL_TOKEN=${toTomlString(permissionConfig.env.PERMISSION_INTERNAL_TOKEN || "")}`,
     "-c", `mcp_servers.permission.env.PERMISSION_SERVER_HOST=${toTomlString(permissionConfig.env.PERMISSION_SERVER_HOST || "")}`,
-    ...["PERMISSION_MISSION_RUN", "PERMISSION_MISSION_TREE"].filter((name) => permissionConfig.env[name])
+    ...["PERMISSION_MISSION_RUN", "PERMISSION_MISSION_TREE", "PERMISSION_DISCUSSION"].filter((name) => permissionConfig.env[name])
       .flatMap((name) => ["-c", `mcp_servers.permission.env.${name}=${toTomlString(permissionConfig.env[name])}`]),
   ];
 }
@@ -443,7 +444,7 @@ function hasTraePermissionRegistration(configText) {
   return typeof configText === "string" && configText.includes("name: permission");
 }
 
-function preparePermissionTransport(cli, { browserSessionId, character = "", workingDirectory = "", permissionServerPort, missionRun }) {
+function preparePermissionTransport(cli, { browserSessionId, character = "", workingDirectory = "", permissionServerPort, missionRun, discussion = false }) {
   const config = CLI_CONFIG[cli];
   if (!config?.supportsPermissionTool || !browserSessionId) {
     return { args: [], cleanupPaths: [] };
@@ -454,7 +455,8 @@ function preparePermissionTransport(cli, { browserSessionId, character = "", wor
     browserSessionId,
     character,
     workingDirectory,
-    missionRun
+    missionRun,
+    discussion
   );
 
   if (config.permissionStyle === "mcp-config-file") {
@@ -639,7 +641,9 @@ function invoke(cli, prompt, sessionId, options = {}) {
     skillDecision = null,
     onRuntimeEvent = null,
     missionRun = null,
+    discussion = null,
   } = options;
+  const discussionMode = Boolean(discussion);
 
   const config = CLI_CONFIG[cli];
   if (!config) {
@@ -731,7 +735,8 @@ function invoke(cli, prompt, sessionId, options = {}) {
         character: character || "",
         workingDirectory: workingDirectory || "",
         permissionServerPort,
-        missionRun,
+        missionRun: discussionMode ? null : missionRun,
+        discussion: discussionMode,
       })
     : null;
   const permissionEnv = usePermission
@@ -740,7 +745,8 @@ function invoke(cli, prompt, sessionId, options = {}) {
         browserSessionId || "",
         character || "",
         workingDirectory || "",
-        missionRun
+        discussionMode ? null : missionRun,
+        discussionMode
       )
     : null;
 
@@ -749,6 +755,12 @@ function invoke(cli, prompt, sessionId, options = {}) {
     const acpPermission = preparedPermission || { mcpServers: [] };
 
     const acpEnv = { ...process.env };
+    if (discussionMode) {
+      delete acpEnv.PERMISSION_MISSION_RUN;
+      delete acpEnv.PERMISSION_MISSION_TREE;
+    } else {
+      delete acpEnv.PERMISSION_DISCUSSION;
+    }
     if (permissionEnv) {
       Object.assign(acpEnv, permissionEnv);
     }
@@ -814,6 +826,12 @@ function invoke(cli, prompt, sessionId, options = {}) {
     const childEnv = {
       ...process.env,
     };
+    if (discussionMode) {
+      delete childEnv.PERMISSION_MISSION_RUN;
+      delete childEnv.PERMISSION_MISSION_TREE;
+    } else {
+      delete childEnv.PERMISSION_DISCUSSION;
+    }
     if (config.supportsPermissionTool && browserSessionId) {
       Object.assign(childEnv, permissionEnv);
     }
@@ -914,7 +932,7 @@ function invoke(cli, prompt, sessionId, options = {}) {
 
       // Codex: 通过 lib/codex-metrics.js 获取完整角色卡片指标
       // rate limits 走 app-server，thread token usage 走 local-fallback
-      if (!missionRun && cli === "codex" && reportedSessionId && onRuntimeEvent) {
+      if (!missionRun && !discussionMode && cli === "codex" && reportedSessionId && onRuntimeEvent) {
         try {
           const allMetrics = await getCodexRoleCardMetrics(reportedSessionId);
           const data = {};
@@ -954,7 +972,7 @@ function invoke(cli, prompt, sessionId, options = {}) {
         } catch { /* ignore metrics errors */ }
       }
 
-      if (!missionRun && cli === "qodercn" && typeof onRuntimeEvent === "function") {
+      if (!missionRun && !discussionMode && cli === "qodercn" && typeof onRuntimeEvent === "function") {
         try {
           const metrics = await getRoleCardMetrics(
             { cli: "qodercn" },
