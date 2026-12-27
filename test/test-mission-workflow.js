@@ -2466,3 +2466,782 @@ test("scan retries outbox while waiting for pre-restart live process and deliver
   raw = rawMission();
   assert.ok(!raw.outbox.some((entry) => entry.id === receipt.messageId));
 });
+
+test("republish in review versions worktrees, archives pending review and isolates human context", async (t) => {
+  const seen = [];
+  const runIds = [];
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    seen.push({ context, tree: task.tree, cwd: task.cwd });
+    runIds.push(task.runId);
+    if (context.stage === "design") {
+      workflow.report(task.runId, {
+        requestId: task.runId,
+        action: "design",
+        summary: "plan rev " + context.requirementRevision,
+        markdown: "# Plan v" + context.requirementRevision,
+      });
+      return { sessionId: "se-v" + context.requirementRevision };
+    }
+    throw new Error("unexpected stage " + context.stage);
+  });
+  const id = fix.mission.id;
+  const workflow = fix.workflow();
+  const rawMission = () => {
+    const db = new DatabaseSync(fix.storage);
+    const row = db.prepare("SELECT data FROM mission WHERE id = ?").get(id);
+    db.close();
+    return JSON.parse(row.data);
+  };
+  const waitInactive = async () => {
+    for (let index = 0; index < 200; index++) {
+      workflow.scan();
+      if (!rawMission().active) return;
+      await delay(25);
+    }
+    assert.fail("role did not finish");
+  };
+  let mission = await waitFor(fix, id, (item) => item.status === "待方案评审");
+  await waitInactive();
+  const v1Paths = { ...mission.paths };
+  const oldReview = mission.reviews.at(-1);
+  assert.equal(mission.requirementRevision, 1);
+  assert.equal(mission.requirementHistory.length, 0);
+  assert.equal(oldReview.revision, 1);
+  fs.writeFileSync(path.join(v1Paths.design, "old-uncommitted.txt"), "keep v1\n");
+  const oldNote = workflow.sendHumanMessage(mission.sessionId, { text: "old note", requestId: "old-note" });
+  assert.equal(workflow.get(id).humanMessages[0].revision, 1);
+
+  throwsStatus(() => workflow.republish("missing", {
+    requirement: "New requirement", criteria: "New criteria", expectedRevision: 1,
+  }), 404);
+  for (const payload of [
+    null, [], {}, { requirement: "x", criteria: "y", expectedRevision: 0 },
+    { requirement: "x", criteria: "y", expectedRevision: "1" },
+    { requirement: "", criteria: "y", expectedRevision: 1 },
+    { requirement: "x".repeat(12_001), criteria: "y", expectedRevision: 1 },
+  ]) {
+    throwsStatus(() => workflow.republish(id, payload), 400);
+  }
+  throwsStatus(() => workflow.republish(id, {
+    requirement: "Change example.js", criteria: "File contains done", expectedRevision: 1,
+  }), 409, /未变化/);
+  throwsStatus(() => workflow.republish(id, {
+    requirement: "New requirement", criteria: "New criteria", expectedRevision: 2,
+  }), 409, /版本/);
+
+  const republished = workflow.republish(id, {
+    requirement: "New requirement", criteria: "New criteria", expectedRevision: 1,
+  });
+  assert.equal(republished.id, id);
+  assert.equal(republished.requirementRevision, 2);
+  assert.equal(republished.requirement, "New requirement");
+  assert.equal(republished.criteria, "New criteria");
+  assert.equal(republished.number, mission.number);
+  assert.equal(republished.sessionId, mission.sessionId);
+  assert.equal(republished.title, mission.title);
+  assert.deepEqual(republished.dependencyIds, mission.dependencyIds);
+  assert.notEqual(republished.paths.design, v1Paths.design);
+  assert.notEqual(republished.paths.development, v1Paths.development);
+  assert.notEqual(republished.paths.integration, v1Paths.integration);
+  assert.notEqual(republished.paths.feature, v1Paths.feature);
+  assert.match(republished.paths.feature, /-v2$/);
+  const archived = republished.requirementHistory[0];
+  assert.equal(archived.revision, 1);
+  assert.equal(archived.requirement, "Change example.js");
+  assert.equal(archived.criteria, "File contains done");
+  assert.deepEqual(archived.paths, v1Paths);
+  const superseded = republished.reviews.find((review) => review.id === oldReview.id);
+  assert.equal(superseded.revision, 1);
+  assert.equal(superseded.decision, null);
+  assert.equal(superseded.superseded, true);
+  assert.equal(superseded.supersededByRevision, 2);
+  assert.equal(workflow.dashboard().missions.find((item) => item.id === id).review, null);
+  assert.equal(workflow.get(id).reviews.at(-1).id, oldReview.id);
+  assert.ok(fs.existsSync(path.join(v1Paths.design, "old-uncommitted.txt")));
+  throwsStatus(() => workflow.decide(id, oldReview.id, { decision: "pass" }), 409, /评审已失效/);
+
+  const duplicateOld = workflow.sendHumanMessage(mission.sessionId, { text: "old note", requestId: "old-note" });
+  assert.equal(duplicateOld.messageId, oldNote.messageId);
+  assert.equal(workflow.get(id).humanMessages.length, 1);
+  const newNote = workflow.sendHumanMessage(mission.sessionId, { text: "v2 note", requestId: "v2-note" });
+  assert.notEqual(newNote.messageId, oldNote.messageId);
+  assert.equal(workflow.get(id).humanMessages.length, 2);
+
+  mission = await waitFor(fix, id, (item) => item.requirementRevision === 2 && item.status === "待方案评审");
+  const v2 = seen.find((entry) => entry.context.requirementRevision === 2);
+  assert.ok(v2);
+  assert.equal(v2.context.requirement, "New requirement");
+  assert.equal(v2.context.criteria, "New criteria");
+  assert.deepEqual(v2.context.humanMessages.map((entry) => entry.text), ["v2 note"]);
+  assert.notEqual(v2.tree, v1Paths.design);
+  assert.notEqual(v2.cwd, seen[0].cwd);
+  assert.ok(fs.existsSync(path.join(v1Paths.design, "old-uncommitted.txt")));
+  const newReview = workflow.get(id).reviews.at(-1);
+  assert.notEqual(newReview.id, oldReview.id);
+  assert.equal(newReview.revision, 2);
+  assert.equal(newReview.decision, null);
+  throwsStatus(() => workflow.report(runIds[0], {
+    requestId: "late-design", action: "design", summary: "late", markdown: "# Late",
+  }), 403, /凭证无效/);
+  assert.ok(fix.events.some((entry) => entry.text?.includes("第 2 版")
+    && entry.text.includes("New requirement") && entry.text.includes("New criteria")));
+});
+
+test("queued republish keeps prerequisites and waits before creating a new worktree", async (t) => {
+  const log = [];
+  const base = autoRunner(log);
+  const fix = environment(t, async (workflow, task) => {
+    const context = workflow.info(task.runId);
+    log.push({
+      id: task.missionId, stage: context.stage, requirement: context.requirement,
+      requirementRevision: context.requirementRevision,
+    });
+    return base(workflow, task);
+  });
+  const workflow = fix.workflow();
+  const dependency = fix.publish({ title: "Prerequisite" });
+  workflow.pause(dependency.id);
+  const waiting = fix.publish({
+    title: "Dependent", requirement: "Old waiting requirement", criteria: "Old waiting criteria",
+    dependencyIds: [dependency.id],
+  });
+  const republished = workflow.republish(waiting.id, {
+    requirement: "New waiting requirement", criteria: "New waiting criteria", expectedRevision: 1,
+  });
+  assert.equal(republished.id, waiting.id);
+  assert.equal(republished.requirementRevision, 2);
+  assert.deepEqual(republished.dependencyIds, [dependency.id]);
+  assert.equal(republished.sessionId, null);
+  workflow.scan();
+  await delay(20);
+  let current = workflow.get(waiting.id);
+  assert.equal(current.execution, "queued");
+  assert.equal(current.sessionId, null);
+  assert.equal(current.attempts, 0);
+  assert.equal(fs.existsSync(current.paths.design), false);
+  throwsStatus(() => workflow.republish(waiting.id, {
+    requirement: "Another", criteria: "Another criteria", expectedRevision: 1,
+  }), 409, /版本/);
+
+  workflow.retry(dependency.id);
+  await finishMission(fix, dependency.id);
+  current = await waitFor(fix, waiting.id, (item) => item.status === "待方案评审");
+  assert.equal(current.requirementRevision, 2);
+  assert.ok(current.dependencies.every((entry) => entry.execution === "done"));
+  assert.ok(log.some((entry) => entry.id === waiting.id && entry.stage === "design"
+    && entry.requirement === "New waiting requirement" && entry.requirementRevision === 2));
+});
+
+test("republish waits for paused active role slot and rejects its stale report", async (t) => {
+  let releaseRun;
+  const gate = new Promise((resolve) => { releaseRun = resolve; });
+  const seen = [];
+  const runIds = [];
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    seen.push({ context, tree: task.tree, cwd: task.cwd });
+    runIds.push(task.runId);
+    if (context.requirementRevision === 1) {
+      await gate;
+      return {};
+    }
+    if (context.stage === "design") {
+      workflow.report(task.runId, {
+        requestId: task.runId, action: "design", summary: "v2 plan", markdown: "# V2",
+      });
+      return { sessionId: "se-v2" };
+    }
+    throw new Error("unexpected stage " + context.stage);
+  });
+  const id = fix.mission.id;
+  const workflow = fix.workflow();
+  const rawMission = () => {
+    const db = new DatabaseSync(fix.storage);
+    const row = db.prepare("SELECT data FROM mission WHERE id = ?").get(id);
+    db.close();
+    return JSON.parse(row.data);
+  };
+  await waitFor(fix, id, (item) => item.execution === "running");
+  assert.equal(seen.length, 1);
+  const v1Paths = { ...workflow.get(id).paths };
+  fs.writeFileSync(path.join(v1Paths.design, "paused-dirty.txt"), "dirty v1\n");
+  workflow.pause(id);
+  assert.equal(workflow.get(id).execution, "paused");
+  assert.ok(rawMission().active);
+  throwsStatus(() => workflow.republish(id, {
+    requirement: "New paused requirement", criteria: "New paused criteria", expectedRevision: 1,
+  }), 409, /角色仍在运行|收尾/);
+  releaseRun();
+  for (let index = 0; index < 200; index++) {
+    workflow.scan();
+    if (!rawMission().active) break;
+    await delay(25);
+  }
+  assert.equal(rawMission().active, null);
+  assert.equal(workflow.get(id).execution, "paused");
+  throwsStatus(() => workflow.report(runIds[0], {
+    requestId: "late-paused", action: "design", summary: "late", markdown: "# Late",
+  }), 403, /凭证无效/);
+  const republished = workflow.republish(id, {
+    requirement: "New paused requirement", criteria: "New paused criteria", expectedRevision: 1,
+  });
+  assert.equal(republished.id, id);
+  assert.equal(republished.requirementRevision, 2);
+  assert.equal(republished.execution, "queued");
+  assert.equal(republished.stage, "design");
+  assert.notEqual(republished.paths.design, v1Paths.design);
+  assert.ok(fs.existsSync(path.join(v1Paths.design, "paused-dirty.txt")));
+  const mission = await waitFor(fix, id, (item) => item.requirementRevision === 2 && item.status === "待方案评审");
+  assert.equal(mission.requirement, "New paused requirement");
+  const v2 = seen.find((entry) => entry.context.requirementRevision === 2);
+  assert.ok(v2);
+  assert.equal(v2.context.criteria, "New paused criteria");
+  assert.notEqual(v2.tree, v1Paths.design);
+  assert.notEqual(v2.cwd, seen[0].cwd);
+  assert.equal(fs.readFileSync(path.join(v1Paths.design, "paused-dirty.txt"), "utf8"), "dirty v1\n");
+});
+
+test("republish isolates feature branches and keeps old review artifacts through dirty cleanup retry", async (t) => {
+  const stages = [];
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    stages.push({
+      stage: context.stage, revision: context.requirementRevision, tree: task.tree, cwd: task.cwd,
+      feature: context.feature, requirement: context.requirement,
+    });
+    const report = (action, fields = {}) => workflow.report(task.runId, {
+      requestId: task.runId + ":" + action, action, summary: action, ...fields,
+    });
+    if (context.stage === "design") {
+      report("design", { markdown: "# Plan v" + context.requirementRevision });
+    } else if (context.stage === "development") {
+      fs.writeFileSync(path.join(task.cwd, "example.js"), "done v" + context.requirementRevision + "\n");
+      report("development", { tests: "passed" });
+    } else if (context.stage === "acceptance") {
+      report("acceptance", { decision: "pass" });
+    } else if (context.stage === "commit") {
+      git(task.tree, ["add", "-A"]);
+      git(task.tree, ["commit", "-m", "v" + context.requirementRevision]);
+      report("commit");
+    } else if (context.stage === "merge") {
+      git(task.tree, ["merge", "--no-ff", "--no-edit", context.approvedHead]);
+      report("merge");
+    }
+    return { sessionId: context.stage + "-v" + context.requirementRevision };
+  });
+  const id = fix.mission.id;
+  const workflow = fix.workflow();
+  const rawMission = () => {
+    const db = new DatabaseSync(fix.storage);
+    const row = db.prepare("SELECT data FROM mission WHERE id = ?").get(id);
+    db.close();
+    return JSON.parse(row.data);
+  };
+  const waitInactive = async () => {
+    for (let index = 0; index < 300; index++) {
+      workflow.scan();
+      if (!rawMission().active) return;
+      await delay(25);
+    }
+    assert.fail("role did not finish");
+  };
+  let mission = await waitFor(fix, id, (item) => item.status === "待方案评审");
+  const v1DesignReview = mission.reviews.at(-1);
+  workflow.decide(id, v1DesignReview.id, { decision: "pass" });
+  mission = await waitFor(fix, id, (item) => item.status === "完成待铲屎官验收");
+  await waitInactive();
+  mission = workflow.get(id);
+  const v1Paths = { ...mission.paths };
+  const v1Final = mission.reviews.at(-1);
+  assert.equal(v1Final.revision, 1);
+  assert.ok(mission.candidate?.tree);
+  assert.ok(mission.acceptanceTrees.length > 0);
+  assert.ok(git(fix.repository, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]).split("\n")
+    .includes(v1Paths.feature));
+  assert.ok(git(fix.repository, ["rev-parse", "--verify", "refs/ai-agent-missions/" + id]));
+  fs.writeFileSync(path.join(v1Paths.development, "old-untracked.txt"), "old dirty\n");
+  assert.match(workflow.diff(id, v1Final.id), /done v1/);
+  assert.deepEqual(workflow.snapshot(id, v1Final.id), ["app/example.js"]);
+
+  const republished = workflow.republish(id, {
+    requirement: "Second requirement", criteria: "Second criteria", expectedRevision: 1,
+  });
+  assert.equal(republished.id, id);
+  assert.equal(republished.requirementRevision, 2);
+  assert.equal(republished.approvedDesign, undefined);
+  assert.equal(republished.candidate, undefined);
+  assert.equal(republished.deliveredHead, undefined);
+  assert.equal(republished.acceptanceNote, undefined);
+  assert.deepEqual(republished.acceptanceTrees, []);
+  assert.deepEqual(rawMission().contexts, {});
+  const archived = republished.requirementHistory[0];
+  assert.equal(archived.revision, 1);
+  assert.ok(archived.acceptanceTrees.length > 0);
+  assert.equal(archived.paths.feature, v1Paths.feature);
+  const oldFinal = republished.reviews.find((review) => review.id === v1Final.id);
+  assert.equal(oldFinal.superseded, true);
+  assert.equal(oldFinal.revision, 1);
+  assert.match(workflow.diff(id, v1Final.id), /done v1/);
+  assert.equal(workflow.snapshot(id, v1Final.id, "app/example.js"), "done v1\n");
+
+  mission = await waitFor(fix, id, (item) => item.requirementRevision === 2 && item.status === "待方案评审");
+  const v2Design = mission.reviews.at(-1);
+  assert.equal(v2Design.revision, 2);
+  assert.match(v2Design.markdown, /Plan v2/);
+  workflow.decide(id, v2Design.id, { decision: "pass" });
+  mission = await waitFor(fix, id, (item) =>
+    item.requirementRevision === 2 && item.status === "完成待铲屎官验收");
+  await waitInactive();
+  mission = workflow.get(id);
+  const v2Paths = { ...mission.paths };
+  assert.notEqual(v2Paths.feature, v1Paths.feature);
+  assert.match(v2Paths.feature, /-v2$/);
+  assert.notEqual(v2Paths.development, v1Paths.development);
+  const v2Development = stages.find((entry) => entry.revision === 2 && entry.stage === "development");
+  const v1Development = stages.find((entry) => entry.revision === 1 && entry.stage === "development");
+  assert.ok(v2Development && v1Development);
+  assert.notEqual(v2Development.tree, v1Development.tree);
+  assert.notEqual(v2Development.cwd, v1Development.cwd);
+  assert.equal(v2Development.feature, v2Paths.feature);
+  assert.equal(v2Development.requirement, "Second requirement");
+  assert.equal(fs.readFileSync(path.join(v1Paths.development, "old-untracked.txt"), "utf8"), "old dirty\n");
+
+  const v2Final = mission.reviews.at(-1);
+  workflow.decide(id, v2Final.id, { decision: "pass" });
+  mission = await waitFor(fix, id, (item) => item.execution === "done" && item.cleanup === "清理待处理");
+  assert.match(mission.cleanupError, /未提交|未跟踪/);
+  assert.ok(fs.existsSync(path.join(v1Paths.development, "old-untracked.txt")));
+  fs.rmSync(path.join(v1Paths.development, "old-untracked.txt"));
+  workflow.retryCleanup(id);
+  mission = await waitFor(fix, id, (item) => item.cleanup === "已清理");
+  const allTrees = [
+    v1Paths.design, v1Paths.development, v1Paths.integration,
+    v2Paths.design, v2Paths.development, v2Paths.integration,
+    ...archived.acceptanceTrees, ...mission.acceptanceTrees,
+  ];
+  for (const tree of allTrees) assert.equal(fs.existsSync(tree), false, tree);
+  assert.match(workflow.diff(id, v1Final.id), /done v1/);
+  assert.equal(workflow.snapshot(id, v1Final.id, "app/example.js"), "done v1\n");
+  assert.match(git(fix.repository, ["show", "delivery:app/example.js"]), /done v2/);
+});
+
+test("legacy mission rows load as requirement revision 1 and can be republished", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mission-legacy-republish-"));
+  const repository = path.join(tmp, "repository");
+  fs.mkdirSync(repository);
+  fs.writeFileSync(path.join(repository, "example.js"), "base\n");
+  git(repository, ["init", "-b", "main"]);
+  git(repository, ["config", "user.name", "Legacy test"]);
+  git(repository, ["config", "user.email", "legacy@example.test"]);
+  git(repository, ["add", "."]);
+  git(repository, ["commit", "-m", "base"]);
+  const storage = path.join(tmp, "missions.sqlite");
+  const setup = () => createMissionWorkflow({
+    storage,
+    getRole: (id) => ["se", "dev"].includes(id) ? { id, name: id, cli: "test" } : undefined,
+    openSession: () => {}, postEvent: () => {}, runRole: async () => ({}),
+  });
+  let workflow = setup();
+  t.after(() => {
+    try { workflow?.close(); } catch {}
+    fs.rmSync(tmp, { force: true, recursive: true });
+  });
+  workflow.setSettings({ architect: "se", developer: "dev" });
+  const published = workflow.publish({
+    title: "Legacy", requirement: "Old requirement", criteria: "Old criteria",
+    directory: repository, branch: "main",
+  });
+  const id = published.id;
+  workflow.close();
+  workflow = null;
+  const db = new DatabaseSync(storage);
+  const row = db.prepare("SELECT data FROM mission WHERE id = ?").get(id);
+  const legacy = JSON.parse(row.data);
+  delete legacy.requirementRevision;
+  delete legacy.requirementHistory;
+  delete legacy.followUpMissionId;
+  delete legacy.previousMissionId;
+  legacy.outbox = [];
+  legacy.execution = "review";
+  legacy.status = "待方案评审";
+  legacy.reviews = [{
+    id: "legacy-review", kind: "design", roleId: "se", markdown: "# Legacy plan",
+    summary: "Legacy", createdAt: 1, decision: null,
+  }];
+  db.prepare("UPDATE mission SET data = ? WHERE id = ?").run(JSON.stringify(legacy), id);
+  db.close();
+  workflow = setup();
+  const loaded = workflow.get(id);
+  assert.equal(loaded.requirementRevision, 1);
+  assert.deepEqual(loaded.requirementHistory, []);
+  assert.equal(loaded.reviews[0].revision, 1);
+  assert.equal(loaded.canRepublish, true);
+  const dashboardEntry = workflow.dashboard().missions.find((item) => item.id === id);
+  assert.equal(dashboardEntry.requirementRevision, 1);
+  assert.equal(dashboardEntry.review.id, "legacy-review");
+  const republished = workflow.republish(id, {
+    requirement: "Updated requirement", criteria: "Updated criteria", expectedRevision: 1,
+  });
+  assert.equal(republished.requirementRevision, 2);
+  assert.equal(republished.requirement, "Updated requirement");
+  assert.equal(republished.requirementHistory[0].revision, 1);
+  assert.equal(republished.reviews[0].superseded, true);
+});
+
+test("completed mission publishes one linked follow-up and preserves downstream dependencies", async (t) => {
+  const log = [];
+  const base = autoRunner(log);
+  const fix = environment(t, async (workflow, task) => {
+    const context = workflow.info(task.runId);
+    log.push({
+      id: task.missionId, stage: context.stage, title: context.title, number: context.number,
+      requirement: context.requirement, requirementRevision: context.requirementRevision,
+    });
+    return base(workflow, task);
+  });
+  const workflow = fix.workflow();
+  const original = fix.publish({
+    title: "Follow source", requirement: "Original requirement", criteria: "Original criteria",
+  });
+  const downstream = fix.publish({
+    title: "Downstream", requirement: "Downstream requirement", criteria: "Downstream criteria",
+    dependencyIds: [original.id],
+  });
+  const originalDone = await finishMission(fix, original.id);
+  assert.equal(originalDone.execution, "done");
+  const rawMission = () => {
+    const db = new DatabaseSync(fix.storage);
+    const row = db.prepare("SELECT data FROM mission WHERE id = ?").get(original.id);
+    db.close();
+    return JSON.parse(row.data);
+  };
+  for (let index = 0; index < 200; index++) {
+    workflow.scan();
+    if (!rawMission().active) break;
+    await delay(25);
+  }
+  assert.equal(rawMission().active, null);
+  assert.match(git(fix.repository, ["show", "delivery:example.js"]), /done/);
+
+  const follow = workflow.republish(original.id, {
+    requirement: "Follow-up requirement", criteria: "Follow-up criteria", expectedRevision: 1,
+  });
+  assert.notEqual(follow.id, original.id);
+  assert.equal(follow.number, 3);
+  assert.equal(follow.previousMissionId, original.id);
+  assert.equal(follow.followUpMissionId, null);
+  assert.equal(follow.requirementRevision, 1);
+  assert.equal(follow.requirement, "Follow-up requirement");
+  assert.equal(follow.criteria, "Follow-up criteria");
+  assert.equal(follow.title, original.title);
+  assert.equal(follow.repo.branch, original.repo.branch);
+  assert.deepEqual(follow.roles, original.roles);
+  assert.deepEqual(follow.dependencyIds, original.dependencyIds);
+  assert.equal(follow.skipHumanReview, original.skipHumanReview);
+  const source = workflow.get(original.id);
+  assert.equal(source.followUpMissionId, follow.id);
+  assert.equal(source.execution, "done");
+  assert.equal(source.status, "已完成");
+  assert.equal(source.mergedHead, originalDone.mergedHead);
+  assert.equal(source.requirement, "Original requirement");
+  assert.equal(source.requirementRevision, 1);
+  assert.equal(source.canRepublish, false);
+  assert.match(source.republishBlockedReason, /后续 Mission/);
+  const dashboard = workflow.dashboard();
+  assert.equal(dashboard.missions.find((item) => item.id === original.id).followUpMissionId, follow.id);
+  assert.equal(dashboard.missions.find((item) => item.id === follow.id).previousMissionId, original.id);
+  throwsStatus(() => workflow.republish(original.id, {
+    requirement: "Another requirement", criteria: "Another criteria", expectedRevision: 1,
+  }), 409, /后续 Mission/);
+  throwsStatus(() => workflow.republish(original.id, {
+    requirement: "Follow-up requirement", criteria: "Follow-up criteria", expectedRevision: 1,
+  }), 409, /后续 Mission/);
+  assert.equal(workflow.dashboard().missions.filter((item) => item.previousMissionId === original.id).length, 1);
+
+  const downstreamDone = await finishMission(fix, downstream.id);
+  assert.equal(downstreamDone.execution, "done");
+  assert.deepEqual(downstreamDone.dependencyIds, [original.id]);
+  assert.ok(downstreamDone.dependencies.every((entry) => entry.execution === "done"));
+  assert.equal(workflow.get(original.id).execution, "done");
+  const followDone = await finishMission(fix, follow.id);
+  assert.equal(followDone.execution, "done");
+  assert.ok(log.some((entry) => entry.id === follow.id && entry.stage === "design"
+    && entry.requirement === "Follow-up requirement" && entry.requirementRevision === 1));
+  assert.match(git(fix.repository, ["show", "delivery:example.js"]), /done/);
+});
+
+test("republish during incomplete merge confirms target already merged before follow-up", async (t) => {
+  let releaseMerge;
+  const mergeGate = new Promise((resolve) => { releaseMerge = resolve; });
+  let mergeTask = null;
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    if (context.stage === "design") {
+      workflow.report(task.runId, {
+        requestId: task.runId, action: "design", summary: "plan", markdown: "# Plan",
+      });
+    } else if (context.stage === "development") {
+      fs.writeFileSync(path.join(task.cwd, "example.js"), "done merged\n");
+      workflow.report(task.runId, {
+        requestId: task.runId, action: "development", summary: "dev", tests: "ok",
+      });
+    } else if (context.stage === "acceptance") {
+      workflow.report(task.runId, {
+        requestId: task.runId, action: "acceptance", summary: "ok", decision: "pass",
+      });
+    } else if (context.stage === "commit") {
+      git(task.tree, ["add", "-A"]);
+      git(task.tree, ["commit", "-m", "impl"]);
+      workflow.report(task.runId, { requestId: task.runId, action: "commit", summary: "commit" });
+    } else if (context.stage === "merge") {
+      mergeTask = task;
+      await mergeGate;
+      return {};
+    }
+    return { sessionId: context.stage };
+  }, { publish: { skipHumanReview: true } });
+  const id = fix.mission.id;
+  const workflow = fix.workflow();
+  const rawMission = () => {
+    const db = new DatabaseSync(fix.storage);
+    const row = db.prepare("SELECT data FROM mission WHERE id = ?").get(id);
+    db.close();
+    return JSON.parse(row.data);
+  };
+  await waitFor(fix, id, (item) => item.stage === "merge" && item.execution === "running");
+  assert.ok(mergeTask);
+  const before = workflow.get(id);
+  assert.ok(before.approvedHead);
+  git(fix.repository, ["update-ref", "refs/heads/delivery", before.approvedHead]);
+  workflow.pause(id);
+  assert.equal(workflow.get(id).execution, "paused");
+  releaseMerge();
+  for (let index = 0; index < 200; index++) {
+    workflow.scan();
+    if (!rawMission().active) break;
+    await delay(25);
+  }
+  assert.equal(rawMission().active, null);
+  assert.equal(workflow.get(id).stage, "merge");
+
+  const missionGit = require("../lib/mission-git");
+  const originalIncludes = missionGit.includes;
+  const historyBeforeFailure = workflow.get(id).history.length;
+  missionGit.includes = () => { throw new Error("git ancestry unavailable"); };
+  try {
+    throwsStatus(() => workflow.republish(id, {
+      requirement: "Merged follow-up", criteria: "Merged criteria", expectedRevision: 1,
+    }), 409, /合并状态/);
+  } finally {
+    missionGit.includes = originalIncludes;
+  }
+  const untouched = workflow.get(id);
+  assert.equal(untouched.requirementRevision, 1);
+  assert.equal(untouched.requirement, "Change example.js");
+  assert.equal(untouched.criteria, "File contains done");
+  assert.equal(untouched.stage, "merge");
+  assert.equal(untouched.execution, "paused");
+  assert.equal(untouched.approvedHead, before.approvedHead);
+  assert.equal(untouched.followUpMissionId, null);
+  assert.equal(untouched.history.length, historyBeforeFailure);
+  assert.equal(rawMission().mergedHead, undefined);
+
+  const follow = workflow.republish(id, {
+    requirement: "Merged follow-up", criteria: "Merged criteria", expectedRevision: 1,
+  });
+  assert.notEqual(follow.id, id);
+  assert.equal(follow.previousMissionId, id);
+  assert.equal(follow.requirement, "Merged follow-up");
+  assert.equal(follow.repo.base, before.approvedHead);
+  const source = workflow.get(id);
+  assert.equal(source.execution, "done");
+  assert.equal(source.status, "已完成");
+  assert.equal(source.mergedHead, before.approvedHead);
+  assert.equal(source.followUpMissionId, follow.id);
+  assert.equal(source.cleanup, "待清理");
+});
+
+test("republish rejects repository identity changes on unfinished and follow-up paths", async (t) => {
+  const fix = fixture(t, async (workflow, task) => {
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    const report = (action, fields = {}) => workflow.report(task.runId, {
+      requestId: task.runId + ":" + action, action, summary: action, ...fields,
+    });
+    if (context.stage === "design") {
+      report("design", { markdown: "# Plan\n\n" + context.requirement });
+    } else if (context.stage === "development") {
+      fs.writeFileSync(path.join(task.cwd, "example.js"), "done " + context.requirement + "\n");
+      report("development", { tests: "ok" });
+    } else if (context.stage === "acceptance") {
+      report("acceptance", { decision: "pass" });
+    } else if (context.stage === "commit") {
+      git(task.tree, ["add", "-A"]);
+      git(task.tree, ["commit", "-m", "impl " + context.title]);
+      report("commit");
+    } else if (context.stage === "merge") {
+      git(task.tree, ["merge", "--no-ff", "--no-edit", context.approvedHead]);
+      report("merge");
+    }
+    return { sessionId: context.stage };
+  });
+  const workflow = fix.workflow();
+  const completed = await finishMission(fix, fix.mission.id);
+  assert.equal(completed.execution, "done");
+  const completedFinal = workflow.get(completed.id).reviews.filter((review) => review.kind === "final").at(-1);
+  assert.ok(completedFinal);
+  assert.match(workflow.diff(completed.id, completedFinal.id), /done Change example\.js/);
+  assert.equal(workflow.snapshot(completed.id, completedFinal.id, "app/example.js"), "done Change example.js\n");
+
+  const subdir = path.join(fix.repository, "app");
+  const unfinished = workflow.publish({
+    title: "Unfinished repo", requirement: "Unfinished old requirement",
+    criteria: "Unfinished old criteria", directory: subdir, branch: "delivery",
+  });
+  await waitFor(fix, unfinished.id, (item) => item.status === "待方案评审");
+  const rawMission = (id) => {
+    const db = new DatabaseSync(fix.storage);
+    const row = db.prepare("SELECT data FROM mission WHERE id = ?").get(id);
+    db.close();
+    return JSON.parse(row.data);
+  };
+  for (let index = 0; index < 200; index++) {
+    workflow.scan();
+    if (!rawMission(unfinished.id).active) break;
+    await delay(25);
+  }
+  assert.equal(rawMission(unfinished.id).active, null);
+  const unfinishedBefore = workflow.get(unfinished.id);
+  const oldReviewId = unfinishedBefore.reviews.at(-1).id;
+  const missionCountBefore = workflow.dashboard().missions.length;
+
+  git(subdir, ["init", "-b", "delivery"]);
+  git(subdir, ["config", "user.name", "Nested test"]);
+  git(subdir, ["config", "user.email", "nested@example.test"]);
+  fs.writeFileSync(path.join(subdir, "nested.txt"), "nested repo\n");
+  git(subdir, ["add", "."]);
+  git(subdir, ["commit", "-m", "nested base"]);
+
+  throwsStatus(() => workflow.republish(unfinished.id, {
+    requirement: "Unfinished new requirement", criteria: "Unfinished new criteria", expectedRevision: 1,
+  }), 409, /仓库/);
+  const unfinishedAfter = workflow.get(unfinished.id);
+  assert.equal(unfinishedAfter.requirementRevision, 1);
+  assert.equal(unfinishedAfter.requirement, "Unfinished old requirement");
+  assert.equal(unfinishedAfter.criteria, "Unfinished old criteria");
+  assert.deepEqual(unfinishedAfter.repo, unfinishedBefore.repo);
+  assert.deepEqual(unfinishedAfter.paths, unfinishedBefore.paths);
+  assert.equal(unfinishedAfter.stage, "design");
+  assert.equal(unfinishedAfter.execution, "review");
+  assert.equal(unfinishedAfter.reviews.at(-1).id, oldReviewId);
+  assert.equal(unfinishedAfter.reviews.at(-1).superseded, undefined);
+  assert.equal(unfinishedAfter.history.length, unfinishedBefore.history.length);
+
+  throwsStatus(() => workflow.republish(completed.id, {
+    requirement: "Follow-up new requirement", criteria: "Follow-up new criteria", expectedRevision: 1,
+  }), 409, /仓库/);
+  const completedAfter = workflow.get(completed.id);
+  assert.equal(completedAfter.requirementRevision, 1);
+  assert.equal(completedAfter.requirement, "Change example.js");
+  assert.equal(completedAfter.followUpMissionId, null);
+  assert.deepEqual(completedAfter.repo, completed.repo);
+  assert.equal(workflow.dashboard().missions.length, missionCountBefore);
+  assert.match(workflow.diff(completed.id, completedFinal.id), /done Change example\.js/);
+  assert.equal(workflow.snapshot(completed.id, completedFinal.id, "app/example.js"), "done Change example.js\n");
+});
+
+test("first dispatch after republish or follow-up rejects repository identity change", async (t) => {
+  const started = [];
+  const fix = fixture(t, async (workflow, task) => {
+    started.push(task.missionId);
+    task.onSpawn(0, false);
+    const context = workflow.info(task.runId);
+    const report = (action, fields = {}) => workflow.report(task.runId, {
+      requestId: task.runId + ":" + action, action, summary: action, ...fields,
+    });
+    if (context.stage === "design") {
+      report("design", { markdown: "# Plan\n\n" + context.requirement });
+    } else if (context.stage === "development") {
+      fs.writeFileSync(path.join(task.cwd, "example.js"), "done " + context.requirement + "\n");
+      report("development", { tests: "ok" });
+    } else if (context.stage === "acceptance") {
+      report("acceptance", { decision: "pass" });
+    } else if (context.stage === "commit") {
+      git(task.tree, ["add", "-A"]);
+      git(task.tree, ["commit", "-m", "impl " + context.title]);
+      report("commit");
+    } else if (context.stage === "merge") {
+      git(task.tree, ["merge", "--no-ff", "--no-edit", context.approvedHead]);
+      report("merge");
+    }
+    return { sessionId: context.stage };
+  });
+  const workflow = fix.workflow();
+  const completed = await finishMission(fix, fix.mission.id);
+  assert.equal(completed.execution, "done");
+  const rawMission = (id) => {
+    const db = new DatabaseSync(fix.storage);
+    const row = db.prepare("SELECT data FROM mission WHERE id = ?").get(id);
+    db.close();
+    return JSON.parse(row.data);
+  };
+  for (let index = 0; index < 200; index++) {
+    workflow.scan();
+    if (!rawMission(completed.id).active) break;
+    await delay(25);
+  }
+  assert.equal(rawMission(completed.id).active, null);
+
+  const subdir = path.join(fix.repository, "app");
+  const queued = workflow.publish({
+    title: "Queued republish target", requirement: "Old queued requirement",
+    criteria: "Old queued criteria", directory: subdir, branch: "delivery",
+  });
+  const queuedRepublished = workflow.republish(queued.id, {
+    requirement: "New queued requirement", criteria: "New queued criteria", expectedRevision: 1,
+  });
+  assert.equal(queuedRepublished.sessionId, null);
+  assert.equal(queuedRepublished.requirementRevision, 2);
+  const follow = workflow.republish(completed.id, {
+    requirement: "Follow requirement", criteria: "Follow criteria", expectedRevision: 1,
+  });
+  assert.equal(follow.sessionId, null);
+  const queuedBefore = {
+    repo: queuedRepublished.repo, paths: queuedRepublished.paths, historyLength: queuedRepublished.history.length,
+  };
+  const followBefore = { repo: follow.repo, paths: follow.paths, historyLength: follow.history.length };
+  const startedBefore = started.length;
+
+  git(subdir, ["init", "-b", "delivery"]);
+  git(subdir, ["config", "user.name", "Nested dispatch test"]);
+  git(subdir, ["config", "user.email", "nested-dispatch@example.test"]);
+  fs.writeFileSync(path.join(subdir, "nested.txt"), "nested repo\n");
+  git(subdir, ["add", "."]);
+  git(subdir, ["commit", "-m", "nested base"]);
+
+  workflow.scan();
+  await delay(20);
+  assert.equal(started.length, startedBefore);
+  assert.ok(!started.includes(queued.id));
+  assert.ok(!started.includes(follow.id));
+  for (const [id, before, revision] of [
+    [queued.id, queuedBefore, 2],
+    [follow.id, followBefore, 1],
+  ]) {
+    const mission = workflow.get(id);
+    assert.equal(mission.sessionId, null);
+    assert.deepEqual(mission.repo, before.repo);
+    assert.deepEqual(mission.paths, before.paths);
+    assert.equal(mission.requirementRevision, revision);
+    assert.equal(mission.execution, "blocked");
+    assert.match(mission.error, /仓库/);
+    assert.equal(mission.attempts, 0);
+    assert.equal(fs.existsSync(mission.paths.design), false);
+    assert.equal(mission.history.length, before.historyLength + 1);
+  }
+});

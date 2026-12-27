@@ -1711,3 +1711,1451 @@ test("旧 SSE resync 在切换代次变化后不重连，也不覆盖失败目�
   assert.match(harness.document.querySelector("#messages").textContent, /加载失败/);
   assert.ok(!harness.document.querySelector("#messages").textContent.includes("mission-source-history"));
 });
+
+function errorResponse(status, payload) {
+  return {
+    ok: false, status,
+    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "application/json" : null) },
+    json: async () => payload,
+    text: async () => JSON.stringify(payload),
+  };
+}
+
+test("Mission 修改需求入口随轮询更新，提交禁用按钮、失败保留输入并打开返回详情", async (t) => {
+  let dashboardState = {
+    missions: [{
+      ...mission("m1", "running", { number: 1, title: "运行中的需求" }),
+      requirementRevision: 2,
+      canRepublish: false,
+      republishBlockedReason: "当前角色仍在运行，请先暂停并等待进程收尾后再修改需求",
+      followUpMissionId: null,
+      previousMissionId: null,
+      review: { id: "review-old", kind: "design" },
+    }],
+    counts: {}, toolApprovals: [],
+  };
+  const detailFor = (id) => {
+    if (id === "m-returned") {
+      return {
+        ...mission("m-returned", "queued", { number: 2, title: "后续 Mission 详情", sessionId: null }),
+        repo: { directory: "/tmp/repo", branch: "main" },
+        skipHumanReview: false,
+        requirement: "New requirement from form",
+        criteria: "New criteria from form",
+        requirementRevision: 1,
+        requirementHistory: [],
+        dependencyIds: [],
+        dependencies: [],
+        history: [],
+        reviews: [],
+        completions: [],
+        followUpMissionId: null,
+        previousMissionId: "m1",
+        canRepublish: true,
+        republishBlockedReason: null,
+      };
+    }
+    const summary = dashboardState.missions.find((item) => item.id === id);
+    return {
+      ...summary,
+      repo: { directory: "/tmp/repo", branch: "main" },
+      skipHumanReview: false,
+      requirement: "Old requirement",
+      criteria: "Old criteria",
+      requirementRevision: 2,
+      requirementHistory: [],
+      dependencyIds: [],
+      dependencies: [],
+      history: [],
+      reviews: [],
+      completions: [],
+      followUpMissionId: null,
+      previousMissionId: null,
+    };
+  };
+  const bodies = [];
+  const dashboardGets = [];
+  const detailGets = [];
+  let submitResponse = null;
+  const harness = createPublishHarness((target, method, options) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") {
+      dashboardGets.push(dashboardState);
+      return jsonResponse(dashboardState);
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    if (pathname === "/api/missions/m1/republish" && method === "POST") {
+      bodies.push(JSON.parse(options.body));
+      return submitResponse.promise;
+    }
+    if (method === "GET" && pathname.startsWith("/api/missions/")) {
+      const id = decodeURIComponent(pathname.slice("/api/missions/".length));
+      detailGets.push(id);
+      return jsonResponse(detailFor(id));
+    }
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "Mission Table");
+  (await harness.button("运行中的需求")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "运行中的需求",
+    "运行中详情未打开");
+  let modify = await harness.button("修改需求");
+  assert.equal(modify.disabled, true);
+  assert.match(harness.document.querySelector("#mission-body").textContent, /先暂停并等待进程收尾/);
+
+  dashboardState = {
+    ...dashboardState,
+    missions: [{ ...dashboardState.missions[0], execution: "queued", canRepublish: true, republishBlockedReason: null }],
+  };
+  await harness.state.intervalCallbacks[0]();
+  await waitFor(() => {
+    const control = [...harness.document.querySelectorAll("#mission-body button")]
+      .find((node) => node.textContent === "修改需求");
+    return control && control.disabled === false;
+  }, "修改需求入口未随轮询恢复");
+  modify = await harness.button("修改需求");
+  modify.click();
+  await waitFor(() => harness.field("requirement")?.value === "Old requirement", "修改需求表单未预填");
+  assert.equal(harness.field("criteria").value, "Old criteria");
+  harness.field("requirement").value = "Pending input keep";
+  harness.field("criteria").value = "Pending criteria keep";
+  await harness.state.intervalCallbacks[0]();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(harness.document.querySelector("#mission-heading").textContent, "修改需求");
+  assert.equal(harness.field("requirement").value, "Pending input keep");
+  assert.equal(harness.field("criteria").value, "Pending criteria keep");
+
+  submitResponse = deferredResponse();
+  harness.field("requirement").value = "Failed requirement text";
+  harness.field("criteria").value = "Failed criteria text";
+  const submit = await harness.button("重新发布");
+  const back = await harness.button("返回");
+  submit.click();
+  await waitFor(() => bodies.length === 1, "重新发布请求未发送");
+  assert.equal(submit.disabled, true);
+  assert.equal(back.disabled, true);
+  assert.deepEqual(bodies[0], {
+    requirement: "Failed requirement text", criteria: "Failed criteria text", expectedRevision: 2,
+  });
+  submitResponse.resolve(errorResponse(409, { error: "需求版本已更新，请刷新后重试" }));
+  await waitFor(() => harness.document.querySelector(".mission-form-error").textContent.includes("需求版本已更新"),
+    "失败原因未在表单内显示");
+  assert.equal(harness.field("requirement").value, "Failed requirement text");
+  assert.equal(harness.field("criteria").value, "Failed criteria text");
+  assert.equal(submit.disabled, false);
+  assert.equal(back.disabled, false);
+  assert.equal(harness.document.querySelector("#mission-error").textContent, "");
+
+  dashboardState = { missions: [], counts: {}, toolApprovals: [] };
+  submitResponse = deferredResponse();
+  harness.field("requirement").value = "New requirement from form";
+  harness.field("criteria").value = "New criteria from form";
+  const getsBefore = dashboardGets.length;
+  submit.click();
+  await waitFor(() => bodies.length === 2, "第二次重新发布请求未发送");
+  assert.deepEqual(bodies[1], {
+    requirement: "New requirement from form", criteria: "New criteria from form", expectedRevision: 2,
+  });
+  submitResponse.resolve(jsonResponse({ id: "m-returned", title: "后续 Mission 详情" }));
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "后续 Mission 详情",
+    "未打开返回的 Mission 详情");
+  await waitFor(() => dashboardGets.length > getsBefore, "发布成功后未刷新仪表盘");
+  assert.match(harness.document.querySelector("#mission-body").textContent, /New requirement from form/);
+  assert.ok(detailGets.includes("m-returned"));
+  assert.ok([...harness.document.querySelectorAll("[data-permission-count]")].every((badge) => badge.hidden === true));
+  assert.ok([...harness.document.querySelectorAll("#mission-body button")]
+    .some((node) => node.textContent === "查看原 Mission"));
+});
+
+test("Mission 详情展示当前版本、历史版本评审与后续 Mission 跳转", async (t) => {
+  const currentPaths = {
+    design: "/wt/v2-design", development: "/wt/v2-development",
+    integration: "/wt/v2-integration", feature: "feature/current-v2",
+  };
+  const oldPaths = {
+    design: "/wt/v1-design", development: "/wt/v1-development",
+    integration: "/wt/v1-integration", feature: "feature/old-v1",
+  };
+  const source = {
+    ...mission("source", "done", { number: 1, title: "已完成的 Mission", status: "已完成", sessionId: null }),
+    requirement: "Current requirement", criteria: "Current criteria", requirementRevision: 2,
+    requirementHistory: [{
+      revision: 1, requirement: "Old requirement", criteria: "Old criteria",
+      paths: oldPaths, acceptanceTrees: [], archivedAt: 1,
+    }],
+    followUpMissionId: "follow", previousMissionId: null,
+    canRepublish: false, republishBlockedReason: "已存在后续 Mission，请在后续 Mission 中修改需求",
+    repo: { directory: "/tmp/repo", branch: "main" },
+    paths: currentPaths,
+    skipHumanReview: false, dependencyIds: [], dependencies: [],
+    history: [], completions: [],
+    reviews: [{
+      id: "old-final", kind: "final", revision: 1, head: "abc123", base: "base123", roundBase: "base123",
+      summary: "old final", tests: "old tests", acceptanceNote: "old acceptance",
+      createdAt: 1, decision: null, superseded: true, supersededByRevision: 2,
+    }],
+  };
+  const follow = {
+    ...mission("follow", "queued", { number: 2, title: "后续 Mission", status: "待设计", sessionId: null }),
+    requirement: "Follow requirement", criteria: "Follow criteria", requirementRevision: 1,
+    requirementHistory: [], followUpMissionId: null, previousMissionId: "source",
+    canRepublish: true, republishBlockedReason: null,
+    repo: { directory: "/tmp/repo", branch: "main" },
+    paths: { ...currentPaths },
+    skipHumanReview: false, dependencyIds: [], dependencies: [],
+    history: [], completions: [], reviews: [],
+  };
+  const harness = createPublishHarness((target, method) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") {
+      return jsonResponse({
+        missions: [
+          { ...source, review: null },
+          { ...follow, review: null },
+        ],
+        counts: {}, toolApprovals: [],
+      });
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    if (method === "GET" && pathname === "/api/missions/source") return jsonResponse(source);
+    if (method === "GET" && pathname === "/api/missions/follow") return jsonResponse(follow);
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("已完成的 Mission")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "已完成的 Mission");
+  const detailText = harness.document.querySelector("#mission-body").textContent;
+  assert.match(detailText, /需求版本 · 第 2 版/);
+  assert.match(detailText, /历史版本 · 第 1 版/);
+  assert.match(detailText, /Old requirement/);
+  assert.match(detailText, /Old criteria/);
+  assert.match(detailText, /feature 分支 · feature\/old-v1/);
+  assert.match(detailText, /开发 worktree · \/wt\/v1-development/);
+  assert.match(detailText, /已被重新发布取代/);
+  assert.ok(![...harness.document.querySelectorAll("#mission-body button")]
+    .some((node) => node.textContent === "Pass"));
+  assert.ok(![...harness.document.querySelectorAll("#mission-body button")]
+    .some((node) => node.textContent === "修改需求"));
+  const followButton = await harness.button("查看后续 Mission");
+  followButton.click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "后续 Mission",
+    "后续 Mission 详情未打开");
+  assert.match(harness.document.querySelector("#mission-body").textContent, /需求版本 · 第 1 版/);
+  const backButton = await harness.button("查看原 Mission");
+  backButton.click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "已完成的 Mission",
+    "原 Mission 详情未打开");
+});
+
+test("Mission 详情展开折叠区后轮询仍同步修改需求入口状态并保留展开", async (t) => {
+  let dashboardState = {
+    missions: [{
+      ...mission("m-detail", "running", { number: 1, title: "展开中的 Mission" }),
+      requirementRevision: 1,
+      canRepublish: false,
+      republishBlockedReason: "当前角色仍在运行，请先暂停并等待进程收尾后再修改需求",
+      followUpMissionId: null,
+      previousMissionId: null,
+      review: null,
+    }],
+    counts: {}, toolApprovals: [],
+  };
+  const detail = () => {
+    const summary = dashboardState.missions[0];
+    return {
+      ...summary,
+      repo: { directory: "/tmp/repo", branch: "main" },
+      skipHumanReview: false,
+      requirement: "Keep requirement",
+      criteria: "Keep criteria",
+      requirementRevision: 1,
+      requirementHistory: [],
+      paths: {
+        design: "/wt/design", development: "/wt/development",
+        integration: "/wt/integration", feature: "feature/m-detail",
+      },
+      dependencyIds: [],
+      dependencies: [],
+      history: [],
+      reviews: [{
+        id: "review-final", kind: "final", revision: 1, head: "head123", base: "base123", roundBase: "base123",
+        summary: "final", tests: "tests", acceptanceNote: "acceptance", createdAt: 2, decision: "pass",
+      }],
+      completions: [],
+    };
+  };
+  const textResponse = (text) => ({
+    ok: true, status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "text/plain" : null) },
+    text: async () => text,
+    json: async () => text,
+  });
+  const harness = createPublishHarness((target, method) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse(dashboardState);
+    if (pathname === "/api/missions/m-detail" && method === "GET") return jsonResponse(detail());
+    if (pathname === "/api/missions/m-detail/reviews/review-final/diff" && method === "GET") {
+      return textResponse("diff --git a/app/example.js b/app/example.js\n+loaded diff\n");
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("展开中的 Mission")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "展开中的 Mission");
+  const archiveNode = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent === "需求与验收标准 · 第 1 版");
+  assert.ok(archiveNode);
+  archiveNode.open = true;
+  const reviewArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(reviewArchive);
+  reviewArchive.open = true;
+  const diffTrigger = [...harness.document.querySelectorAll("#mission-body button")]
+    .find((node) => node.textContent === "查看累计 diff");
+  assert.ok(diffTrigger);
+  diffTrigger.click();
+  await waitFor(() => [...harness.document.querySelectorAll("#mission-body .mission-preview .mission-code")]
+    .some((node) => !node.hidden && node.textContent.includes("loaded diff")), "累计 diff 未加载");
+  let modify = await harness.button("修改需求");
+  assert.equal(modify.disabled, true);
+  dashboardState = {
+    ...dashboardState,
+    missions: [{
+      ...dashboardState.missions[0],
+      execution: "queued", canRepublish: true, republishBlockedReason: null,
+    }],
+  };
+  await harness.state.intervalCallbacks[0]();
+  await waitFor(() => {
+    const control = [...harness.document.querySelectorAll("#mission-body button")]
+      .find((node) => node.textContent === "修改需求");
+    return control && control.disabled === false;
+  }, "展开折叠区后轮询未同步修改需求入口状态");
+  const refreshedArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent === "需求与验收标准 · 第 1 版");
+  assert.ok(refreshedArchive);
+  assert.equal(refreshedArchive.open, true, "轮询刷新后折叠区展开状态丢失");
+  const refreshedReview = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(refreshedReview);
+  assert.equal(refreshedReview.open, true, "轮询刷新后评审区展开状态丢失");
+  assert.ok([...harness.document.querySelectorAll("#mission-body .mission-preview .mission-code")]
+    .some((node) => !node.hidden && node.textContent.includes("loaded diff")), "轮询刷新后已加载 diff 被清空");
+  modify = await harness.button("修改需求");
+  assert.equal(modify.disabled, false);
+});
+
+test("旧修改需求提交返回后不覆盖重新打开表单的输入", async (t) => {
+  const dashboardState = {
+    missions: [{
+      ...mission("m-reopen", "queued", { number: 1, title: "重开表单的 Mission", sessionId: null }),
+      requirementRevision: 1,
+      canRepublish: true,
+      republishBlockedReason: null,
+      followUpMissionId: null,
+      previousMissionId: null,
+      review: null,
+    }],
+    counts: {}, toolApprovals: [],
+  };
+  const detail = () => ({
+    ...dashboardState.missions[0],
+    repo: { directory: "/tmp/repo", branch: "main" },
+    skipHumanReview: false,
+    requirement: "Original requirement",
+    criteria: "Original criteria",
+    requirementRevision: 1,
+    requirementHistory: [],
+    paths: {
+      design: "/wt/design", development: "/wt/development",
+      integration: "/wt/integration", feature: "feature/m-reopen",
+    },
+    dependencyIds: [],
+    dependencies: [],
+    history: [],
+    reviews: [],
+    completions: [],
+  });
+  const bodies = [];
+  const detailGets = [];
+  let dashboardGets = 0;
+  let postResponse = null;
+  let heldDashboard = null;
+  const harness = createPublishHarness((target, method, options) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") {
+      dashboardGets++;
+      if (heldDashboard) {
+        const gate = heldDashboard;
+        heldDashboard = null;
+        return gate.promise.then(() => jsonResponse(dashboardState));
+      }
+      return jsonResponse(dashboardState);
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    if (pathname === "/api/missions/m-reopen/republish" && method === "POST") {
+      bodies.push(JSON.parse(options.body));
+      return postResponse.promise;
+    }
+    if (pathname === "/api/missions/m-reopen" && method === "GET") {
+      detailGets.push(pathname);
+      return jsonResponse(detail());
+    }
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  async function openForm() {
+    harness.document.querySelector("#mission-table-open").click();
+    await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "Mission Table",
+      "列表未打开");
+    (await harness.button("重开表单的 Mission")).click();
+    await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "重开表单的 Mission",
+      "详情未打开");
+    (await harness.button("修改需求")).click();
+    await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "修改需求"
+      && harness.field("requirement"), "修改表单未打开");
+  }
+
+  await openForm();
+  assert.equal(harness.field("requirement").value, "Original requirement");
+  assert.equal(harness.field("criteria").value, "Original criteria");
+  postResponse = deferredResponse();
+  harness.field("requirement").value = "First submission";
+  harness.field("criteria").value = "First criteria";
+  (await harness.button("重新发布")).click();
+  await waitFor(() => bodies.length === 1, "首次提交未发送");
+  harness.document.querySelector("#mission-close").click();
+  assert.equal(harness.document.querySelector("#mission-dialog").open, false);
+  await openForm();
+  harness.field("requirement").value = "Second form input";
+  harness.field("criteria").value = "Second form criteria";
+  const detailGetsAfterReopen = detailGets.length;
+  postResponse.resolve(jsonResponse({ id: "m-reopen", title: "重开表单的 Mission" }));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(harness.document.querySelector("#mission-heading").textContent, "修改需求");
+  assert.equal(harness.document.querySelector("#mission-dialog").open, true);
+  assert.equal(harness.field("requirement").value, "Second form input");
+  assert.equal(harness.field("criteria").value, "Second form criteria");
+  assert.equal(harness.document.querySelector(".mission-form-error").textContent, "");
+  assert.equal(detailGets.length, detailGetsAfterReopen);
+  assert.equal((await harness.button("重新发布")).disabled, false);
+
+  postResponse = deferredResponse();
+  const dashboardGate = deferredResponse();
+  heldDashboard = dashboardGate;
+  const dashboardGetsBefore = dashboardGets;
+  const secondSubmit = await harness.button("重新发布");
+  harness.field("requirement").value = "Third submission";
+  harness.field("criteria").value = "Third criteria";
+  secondSubmit.click();
+  await waitFor(() => bodies.length === 2, "第二次提交未发送");
+  postResponse.resolve(jsonResponse({ id: "m-reopen", title: "重开表单的 Mission" }));
+  await waitFor(() => dashboardGets > dashboardGetsBefore, "提交成功后未等待仪表盘刷新");
+  harness.document.querySelector("#mission-close").click();
+  await openForm();
+  harness.field("requirement").value = "Fourth form input";
+  harness.field("criteria").value = "Fourth form criteria";
+  const detailGetsBeforeRelease = detailGets.length;
+  assert.ok(dashboardGate);
+  heldDashboard = null;
+  dashboardGate.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(harness.document.querySelector("#mission-heading").textContent, "修改需求");
+  assert.equal(harness.field("requirement").value, "Fourth form input");
+  assert.equal(harness.field("criteria").value, "Fourth form criteria");
+  assert.equal(harness.document.querySelector("#mission-dialog").open, true);
+  assert.equal(detailGets.length, detailGetsBeforeRelease);
+});
+
+test("重新发布成功后仪表盘刷新失败仍打开返回的 Mission 详情", async (t) => {
+  const dashboardState = {
+    missions: [{
+      ...mission("m-published", "queued", { number: 1, title: "待发布 Mission", sessionId: null }),
+      requirementRevision: 1,
+      canRepublish: true,
+      republishBlockedReason: null,
+      followUpMissionId: null,
+      previousMissionId: null,
+      review: null,
+    }],
+    counts: {}, toolApprovals: [],
+  };
+  const detailFor = (id) => {
+    if (id === "m-returned") {
+      return {
+        ...mission("m-returned", "queued", { number: 2, title: "返回的 Mission 详情", sessionId: null }),
+        repo: { directory: "/tmp/repo", branch: "main" },
+        skipHumanReview: false,
+        requirement: "New requirement",
+        criteria: "New criteria",
+        requirementRevision: 1,
+        requirementHistory: [],
+        paths: {
+          design: "/wt/design", development: "/wt/development",
+          integration: "/wt/integration", feature: "feature/m-returned",
+        },
+        dependencyIds: [], dependencies: [], history: [], reviews: [], completions: [],
+        followUpMissionId: null, previousMissionId: "m-published",
+        canRepublish: true, republishBlockedReason: null,
+      };
+    }
+    const summary = dashboardState.missions[0];
+    return {
+      ...summary,
+      repo: { directory: "/tmp/repo", branch: "main" },
+      skipHumanReview: false,
+      requirement: "Old requirement",
+      criteria: "Old criteria",
+      requirementRevision: 1,
+      requirementHistory: [],
+      paths: {
+        design: "/wt/design", development: "/wt/development",
+        integration: "/wt/integration", feature: "feature/m-published",
+      },
+      dependencyIds: [], dependencies: [], history: [], reviews: [], completions: [],
+    };
+  };
+  const bodies = [];
+  const detailGets = [];
+  let dashboardFails = 0;
+  let failDashboard = false;
+  let postResponse = null;
+  const harness = createPublishHarness((target, method, options) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") {
+      if (failDashboard) {
+        failDashboard = false;
+        dashboardFails++;
+        return errorResponse(503, { error: "dashboard unavailable" });
+      }
+      return jsonResponse(dashboardState);
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    if (pathname === "/api/missions/m-published/republish" && method === "POST") {
+      bodies.push(JSON.parse(options.body));
+      return postResponse.promise;
+    }
+    if (method === "GET" && pathname.startsWith("/api/missions/")) {
+      const id = decodeURIComponent(pathname.slice("/api/missions/".length));
+      detailGets.push(id);
+      return jsonResponse(detailFor(id));
+    }
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("待发布 Mission")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "待发布 Mission");
+  (await harness.button("修改需求")).click();
+  await waitFor(() => harness.field("requirement")?.value === "Old requirement", "修改表单未预填");
+  harness.field("requirement").value = "New requirement";
+  harness.field("criteria").value = "New criteria";
+  postResponse = deferredResponse();
+  (await harness.button("重新发布")).click();
+  await waitFor(() => bodies.length === 1, "重新发布请求未发送");
+  failDashboard = true;
+  postResponse.resolve(jsonResponse({ id: "m-returned", title: "返回的 Mission 详情" }));
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "返回的 Mission 详情",
+    "仪表盘刷新失败后未继续打开返回的 Mission 详情");
+  assert.equal(dashboardFails, 1);
+  assert.ok(detailGets.includes("m-returned"));
+  assert.equal(harness.document.querySelector("#mission-error").textContent, "");
+  assert.match(harness.document.querySelector("#mission-body").textContent, /New requirement/);
+  dashboardState.missions.unshift({
+    ...detailFor("m-returned"),
+    review: null,
+  });
+  await harness.state.intervalCallbacks[0]();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(harness.document.querySelector("#mission-heading").textContent, "返回的 Mission 详情");
+});
+
+test("重开表单后旧提交等待仪表盘刷新失败不覆盖新输入", async (t) => {
+  const dashboardState = {
+    missions: [{
+      ...mission("m-race", "queued", { number: 1, title: "失败刷新表单", sessionId: null }),
+      requirementRevision: 1,
+      canRepublish: true,
+      republishBlockedReason: null,
+      followUpMissionId: null,
+      previousMissionId: null,
+      review: null,
+    }],
+    counts: {}, toolApprovals: [],
+  };
+  const detail = () => ({
+    ...dashboardState.missions[0],
+    repo: { directory: "/tmp/repo", branch: "main" },
+    skipHumanReview: false,
+    requirement: "Original requirement",
+    criteria: "Original criteria",
+    requirementRevision: 1,
+    requirementHistory: [],
+    paths: {
+      design: "/wt/design", development: "/wt/development",
+      integration: "/wt/integration", feature: "feature/m-race",
+    },
+    dependencyIds: [], dependencies: [], history: [], reviews: [], completions: [],
+  });
+  const bodies = [];
+  const detailGets = [];
+  let dashboardGets = 0;
+  let postResponse = null;
+  let dashboardGate = null;
+  const harness = createPublishHarness((target, method, options) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") {
+      dashboardGets++;
+      if (dashboardGate) {
+        const gate = dashboardGate;
+        dashboardGate = null;
+        return gate.promise.then(() => jsonResponse(dashboardState));
+      }
+      return jsonResponse(dashboardState);
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    if (pathname === "/api/missions/m-race/republish" && method === "POST") {
+      bodies.push(JSON.parse(options.body));
+      return postResponse.promise;
+    }
+    if (pathname === "/api/missions/m-race" && method === "GET") {
+      detailGets.push(pathname);
+      return jsonResponse(detail());
+    }
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  async function openForm() {
+    harness.document.querySelector("#mission-table-open").click();
+    await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "Mission Table");
+    (await harness.button("失败刷新表单")).click();
+    await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "失败刷新表单");
+    (await harness.button("修改需求")).click();
+    await waitFor(() => harness.field("requirement")?.value === "Original requirement");
+  }
+  await openForm();
+  postResponse = deferredResponse();
+  harness.field("requirement").value = "Old submission";
+  harness.field("criteria").value = "Old criteria";
+  (await harness.button("重新发布")).click();
+  await waitFor(() => bodies.length === 1, "重新发布请求未发送");
+  const gate = deferredResponse();
+  dashboardGate = gate;
+  const dashboardBefore = dashboardGets;
+  postResponse.resolve(jsonResponse({ id: "m-race", title: "失败刷新表单" }));
+  await waitFor(() => dashboardGets > dashboardBefore, "提交成功后未等待仪表盘刷新");
+  harness.document.querySelector("#mission-close").click();
+  await openForm();
+  harness.field("requirement").value = "Reopened input";
+  harness.field("criteria").value = "Reopened criteria";
+  const detailGetsBefore = detailGets.length;
+  gate.reject(new Error("dashboard unavailable"));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(harness.document.querySelector("#mission-heading").textContent, "修改需求");
+  assert.equal(harness.field("requirement").value, "Reopened input");
+  assert.equal(harness.field("criteria").value, "Reopened criteria");
+  assert.equal(harness.document.querySelector(".mission-form-error").textContent, "");
+  assert.equal(detailGets.length, detailGetsBefore);
+});
+
+test("轮询同步入口状态时保留已打开的打回表单和未提交意见", async (t) => {
+  let dashboardState = {
+    missions: [{
+      ...mission("m-review", "review", { number: 1, title: "待打回 Mission", status: "完成待铲屎官验收" }),
+      requirementRevision: 1,
+      canRepublish: false,
+      republishBlockedReason: "当前角色仍在运行，请先暂停并等待进程收尾后再修改需求",
+      followUpMissionId: null,
+      previousMissionId: null,
+      review: { id: "review-final", kind: "final" },
+    }],
+    counts: {}, toolApprovals: [],
+  };
+  const detail = () => {
+    const summary = dashboardState.missions[0];
+    return {
+      ...summary,
+      repo: { directory: "/tmp/repo", branch: "main" },
+      skipHumanReview: false,
+      requirement: "Review requirement",
+      criteria: "Review criteria",
+      requirementRevision: 1,
+      requirementHistory: [],
+      paths: {
+        design: "/wt/design", development: "/wt/development",
+        integration: "/wt/integration", feature: "feature/m-review",
+      },
+      dependencyIds: [],
+      dependencies: [],
+      history: [],
+      completions: [],
+      reviews: [{
+        id: "review-final", kind: "final", revision: 1, head: "head123", base: "base123", roundBase: "base123",
+        summary: "final", tests: "tests", acceptanceNote: "acceptance", createdAt: 1, decision: null, roleId: "se",
+      }],
+    };
+  };
+  const harness = createPublishHarness((target, method) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse(dashboardState);
+    if (pathname === "/api/missions/m-review" && method === "GET") return jsonResponse(detail());
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("待打回 Mission")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "待打回 Mission");
+  const reviewArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(reviewArchive);
+  reviewArchive.open = true;
+  (await harness.button("打回")).click();
+  const note = harness.document.querySelector('#mission-body textarea[aria-label="打回意见"]');
+  assert.ok(note);
+  assert.equal(note.parentElement.hidden, false);
+  note.value = "退回意见保留";
+  note.dispatchEvent(new harness.window.Event("input", { bubbles: true }));
+  dashboardState = {
+    ...dashboardState,
+    missions: [{
+      ...dashboardState.missions[0],
+      canRepublish: true,
+      republishBlockedReason: null,
+    }],
+  };
+  await harness.state.intervalCallbacks[0]();
+  await waitFor(() => {
+    const control = [...harness.document.querySelectorAll("#mission-body button")]
+      .find((node) => node.textContent === "修改需求");
+    return control && control.disabled === false;
+  }, "打回表单展开时轮询未同步修改需求入口状态");
+  const refreshedReview = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(refreshedReview);
+  assert.equal(refreshedReview.open, true);
+  const refreshedNote = harness.document.querySelector('#mission-body textarea[aria-label="打回意见"]');
+  assert.ok(refreshedNote);
+  assert.equal(refreshedNote.value, "退回意见保留");
+  assert.equal(refreshedNote.parentElement.hidden, false, "轮询刷新后打回表单被折叠");
+});
+
+function reviewMissionFixture(id, title) {
+  const dashboardState = {
+    missions: [{
+      ...mission(id, "review", { number: 1, title, status: "完成待铲屎官验收" }),
+      requirementRevision: 1,
+      canRepublish: false,
+      republishBlockedReason: "当前角色仍在运行，请先暂停并等待进程收尾后再修改需求",
+      followUpMissionId: null,
+      previousMissionId: null,
+      review: { id: "review-final", kind: "final" },
+    }],
+    counts: {}, toolApprovals: [],
+  };
+  const detail = () => {
+    const summary = dashboardState.missions[0];
+    return {
+      ...summary,
+      repo: { directory: "/tmp/repo", branch: "main" },
+      skipHumanReview: false,
+      requirement: "Review requirement",
+      criteria: "Review criteria",
+      requirementRevision: 1,
+      requirementHistory: [],
+      paths: {
+        design: "/wt/design", development: "/wt/development",
+        integration: "/wt/integration", feature: "feature/" + id,
+      },
+      dependencyIds: [],
+      dependencies: [],
+      history: [],
+      completions: [],
+      reviews: [{
+        id: "review-final", kind: "final", revision: 1, head: "head123", base: "base123", roundBase: "base123",
+        summary: "final", tests: "tests", acceptanceNote: "acceptance", createdAt: 1, decision: null, roleId: "se",
+      }],
+    };
+  };
+  return { dashboardState, detail };
+}
+
+test("轮询读取详情失败时保留打回表单，恢复后同步入口状态", async (t) => {
+  const fixture = reviewMissionFixture("m-review-fail", "失败刷新评审 Mission");
+  let detailRequests = 0;
+  let failDetail = false;
+  const harness = createPublishHarness((target, method) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse(fixture.dashboardState);
+    if (pathname === "/api/missions/m-review-fail" && method === "GET") {
+      detailRequests++;
+      if (failDetail) {
+        failDetail = false;
+        return errorResponse(503, { error: "detail unavailable" });
+      }
+      return jsonResponse(fixture.detail());
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("失败刷新评审 Mission")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "失败刷新评审 Mission");
+  const reviewArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(reviewArchive);
+  reviewArchive.open = true;
+  (await harness.button("打回")).click();
+  let note = harness.document.querySelector('#mission-body textarea[aria-label="打回意见"]');
+  note.value = "失败期间保留的意见";
+  note.dispatchEvent(new harness.window.Event("input", { bubbles: true }));
+  fixture.dashboardState.missions[0].canRepublish = true;
+  fixture.dashboardState.missions[0].republishBlockedReason = null;
+  failDetail = true;
+  const requestsBefore = detailRequests;
+  await harness.state.intervalCallbacks[0]();
+  await waitFor(() => detailRequests > requestsBefore, "失败的详情刷新请求未发出");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(harness.document.querySelector("#mission-heading").textContent, "失败刷新评审 Mission");
+  let currentArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(currentArchive && currentArchive.open, "详情读取失败后折叠区被关闭");
+  note = harness.document.querySelector('#mission-body textarea[aria-label="打回意见"]');
+  assert.ok(note);
+  assert.equal(note.parentElement.hidden, false, "详情读取失败后打回表单消失");
+  assert.equal(note.value, "失败期间保留的意见");
+  assert.equal((await harness.button("修改需求")).disabled, true);
+
+  await harness.state.intervalCallbacks[0]();
+  await waitFor(() => {
+    const control = [...harness.document.querySelectorAll("#mission-body button")]
+      .find((node) => node.textContent === "修改需求");
+    return control && control.disabled === false;
+  }, "详情恢复后未同步修改需求入口状态");
+  currentArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(currentArchive && currentArchive.open);
+  note = harness.document.querySelector('#mission-body textarea[aria-label="打回意见"]');
+  assert.ok(note);
+  assert.equal(note.parentElement.hidden, false);
+  assert.equal(note.value, "失败期间保留的意见");
+});
+
+test("重叠详情轮询响应时保留打回表单并更新入口状态", async (t) => {
+  const fixture = reviewMissionFixture("m-review-overlap", "重叠刷新评审 Mission");
+  const heldDetails = [];
+  let holdDetails = false;
+  const harness = createPublishHarness((target, method) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse(fixture.dashboardState);
+    if (pathname === "/api/missions/m-review-overlap" && method === "GET") {
+      if (holdDetails) {
+        const held = deferredResponse();
+        heldDetails.push(held);
+        if (heldDetails.length === 2) holdDetails = false;
+        return held.promise;
+      }
+      return jsonResponse(fixture.detail());
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("重叠刷新评审 Mission")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "重叠刷新评审 Mission");
+  const reviewArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(reviewArchive);
+  reviewArchive.open = true;
+  (await harness.button("打回")).click();
+  let note = harness.document.querySelector('#mission-body textarea[aria-label="打回意见"]');
+  note.value = "重叠期间保留的意见";
+  note.dispatchEvent(new harness.window.Event("input", { bubbles: true }));
+  fixture.dashboardState.missions[0].canRepublish = true;
+  fixture.dashboardState.missions[0].republishBlockedReason = null;
+  holdDetails = true;
+  const firstPoll = harness.state.intervalCallbacks[0]();
+  await waitFor(() => heldDetails.length === 1, "首个重叠详情请求未发出");
+  const secondPoll = harness.state.intervalCallbacks[0]();
+  await waitFor(() => heldDetails.length === 2, "第二个重叠详情请求未发出");
+  heldDetails[0].resolve(jsonResponse(fixture.detail()));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(harness.document.querySelector("#mission-heading").textContent, "重叠刷新评审 Mission");
+  let currentArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(currentArchive && currentArchive.open, "旧详情响应返回后折叠区被关闭");
+  note = harness.document.querySelector('#mission-body textarea[aria-label="打回意见"]');
+  assert.ok(note);
+  assert.equal(note.parentElement.hidden, false, "旧详情响应返回后打回表单消失");
+  assert.equal(note.value, "重叠期间保留的意见");
+  assert.equal((await harness.button("修改需求")).disabled, false);
+
+  heldDetails[1].resolve(jsonResponse(fixture.detail()));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  currentArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(currentArchive && currentArchive.open);
+  note = harness.document.querySelector('#mission-body textarea[aria-label="打回意见"]');
+  assert.ok(note);
+  assert.equal(note.parentElement.hidden, false);
+  assert.equal(note.value, "重叠期间保留的意见");
+  assert.equal((await harness.button("修改需求")).disabled, false);
+  await Promise.allSettled([firstPoll, secondPoll]);
+});
+
+test("持续慢速详情响应下重叠轮询仍能更新同一详情并保留打回表单", async (t) => {
+  const fixture = reviewMissionFixture("m-review-slow", "慢速刷新评审 Mission");
+  const heldDetails = [];
+  let holdDetails = false;
+  const harness = createPublishHarness((target, method) => {
+    const pathname = new URL(target, "http://localhost/").pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse(fixture.dashboardState);
+    if (pathname === "/api/missions/m-review-slow" && method === "GET") {
+      if (holdDetails) {
+        const held = deferredResponse();
+        heldDetails.push(held);
+        return held.promise;
+      }
+      return jsonResponse(fixture.detail());
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("慢速刷新评审 Mission")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "慢速刷新评审 Mission");
+  const reviewArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(reviewArchive);
+  reviewArchive.open = true;
+  (await harness.button("打回")).click();
+  let note = harness.document.querySelector('#mission-body textarea[aria-label="打回意见"]');
+  note.value = "慢速响应保留的意见";
+  note.dispatchEvent(new harness.window.Event("input", { bubbles: true }));
+  fixture.dashboardState.missions[0].canRepublish = true;
+  fixture.dashboardState.missions[0].republishBlockedReason = null;
+  holdDetails = true;
+  const polls = [];
+  for (let index = 0; index < 3; index++) {
+    polls.push(harness.state.intervalCallbacks[0]());
+    await waitFor(() => heldDetails.length === index + 1, "慢速详情请求未发出: " + (index + 1));
+  }
+  holdDetails = false;
+  heldDetails[0].resolve(jsonResponse(fixture.detail()));
+  await waitFor(() => {
+    const control = [...harness.document.querySelectorAll("#mission-body button")]
+      .find((node) => node.textContent === "修改需求");
+    return control && control.disabled === false;
+  }, "首个慢速响应未同步修改需求入口状态");
+  let currentArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(currentArchive && currentArchive.open);
+  note = harness.document.querySelector('#mission-body textarea[aria-label="打回意见"]');
+  assert.ok(note);
+  assert.equal(note.parentElement.hidden, false);
+  assert.equal(note.value, "慢速响应保留的意见");
+  for (let index = 1; index < heldDetails.length; index++) {
+    heldDetails[index].resolve(jsonResponse(fixture.detail()));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal((await harness.button("修改需求")).disabled, false);
+    currentArchive = [...harness.document.querySelectorAll("#mission-body details")]
+      .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+    assert.ok(currentArchive && currentArchive.open);
+    note = harness.document.querySelector('#mission-body textarea[aria-label="打回意见"]');
+    assert.ok(note && note.parentElement.hidden === false);
+    assert.equal(note.value, "慢速响应保留的意见");
+  }
+  await Promise.allSettled(polls);
+});
+
+test("验收快照内容绑定实际请求文件且恢复后文件名与正文一致", async (t) => {
+  const fixture = reviewMissionFixture("m-snapshot", "快照缓存 Mission");
+  let pendingA = null;
+  let aRequests = 0;
+  const textResponse = (text) => ({
+    ok: true, status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "text/plain" : null) },
+    text: async () => text,
+    json: async () => text,
+  });
+  const harness = createPublishHarness((target, method) => {
+    const url = new URL(target, "http://localhost/");
+    const pathname = url.pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse(fixture.dashboardState);
+    if (pathname === "/api/missions/m-snapshot" && method === "GET") return jsonResponse(fixture.detail());
+    if (pathname === "/api/missions/m-snapshot/reviews/review-final/snapshot" && method === "GET") {
+      const file = url.searchParams.get("file");
+      if (!file) return jsonResponse(["a.txt", "b.txt"]);
+      if (file === "a.txt") {
+        aRequests++;
+        return pendingA.promise;
+      }
+      return textResponse("B content\n");
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("快照缓存 Mission")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "快照缓存 Mission");
+  const reviewArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(reviewArchive);
+  reviewArchive.open = true;
+  (await harness.button("浏览验收提交文件")).click();
+  await waitFor(() => harness.document.querySelector('#mission-body select[aria-label="已归档文件"]')?.options.length === 2,
+    "快照文件列表未加载");
+  const select = harness.document.querySelector('#mission-body select[aria-label="已归档文件"]');
+  select.value = "a.txt";
+  pendingA = deferredResponse();
+  (await harness.button("打开文件")).click();
+  await waitFor(() => aRequests === 1, "a.txt 快照请求未发出");
+  select.value = "b.txt";
+  pendingA.resolve(textResponse("A content\n"));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  fixture.dashboardState.missions[0].canRepublish = true;
+  fixture.dashboardState.missions[0].republishBlockedReason = null;
+  await harness.state.intervalCallbacks[0]();
+  await waitFor(() => {
+    const control = [...harness.document.querySelectorAll("#mission-body button")]
+      .find((node) => node.textContent === "修改需求");
+    return control && control.disabled === false;
+  }, "快照详情轮询未完成");
+  const refreshedSelect = harness.document.querySelector('#mission-body select[aria-label="已归档文件"]');
+  const snapshotRoot = refreshedSelect.parentElement.parentElement;
+  const preview = [...snapshotRoot.children].find((node) => node.tagName === "PRE");
+  assert.ok(preview);
+  assert.equal(refreshedSelect.value, "b.txt");
+  assert.equal(preview.hidden, true);
+  refreshedSelect.value = "a.txt";
+  refreshedSelect.dispatchEvent(new harness.window.Event("change", { bubbles: true }));
+  assert.equal(preview.hidden, false);
+  assert.equal(preview.textContent, "A content\n");
+});
+
+test("验收快照乱序响应不回退较新的文件选择", async (t) => {
+  const fixture = reviewMissionFixture("m-snapshot-race", "快照乱序 Mission");
+  let pendingA = null;
+  let aRequests = 0;
+  let bRequests = 0;
+  const textResponse = (text) => ({
+    ok: true, status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "text/plain" : null) },
+    text: async () => text,
+    json: async () => text,
+  });
+  const harness = createPublishHarness((target, method) => {
+    const url = new URL(target, "http://localhost/");
+    const pathname = url.pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse(fixture.dashboardState);
+    if (pathname === "/api/missions/m-snapshot-race" && method === "GET") return jsonResponse(fixture.detail());
+    if (pathname === "/api/missions/m-snapshot-race/reviews/review-final/snapshot" && method === "GET") {
+      const file = url.searchParams.get("file");
+      if (!file) return jsonResponse(["a.txt", "b.txt"]);
+      if (file === "a.txt") {
+        aRequests++;
+        return pendingA.promise;
+      }
+      bRequests++;
+      return textResponse("B content\n");
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("快照乱序 Mission")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "快照乱序 Mission");
+  const reviewArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(reviewArchive);
+  reviewArchive.open = true;
+  (await harness.button("浏览验收提交文件")).click();
+  await waitFor(() => harness.document.querySelector('#mission-body select[aria-label="已归档文件"]')?.options.length === 2,
+    "快照文件列表未加载");
+  let select = harness.document.querySelector('#mission-body select[aria-label="已归档文件"]');
+  select.value = "a.txt";
+  pendingA = deferredResponse();
+  (await harness.button("打开文件")).click();
+  await waitFor(() => aRequests === 1, "a.txt 快照请求未发出");
+
+  fixture.dashboardState.missions[0].canRepublish = true;
+  fixture.dashboardState.missions[0].republishBlockedReason = null;
+  await harness.state.intervalCallbacks[0]();
+  await waitFor(() => {
+    const control = [...harness.document.querySelectorAll("#mission-body button")]
+      .find((node) => node.textContent === "修改需求");
+    return control && control.disabled === false;
+  }, "a.txt 请求期间的详情轮询未完成");
+  select = harness.document.querySelector('#mission-body select[aria-label="已归档文件"]');
+  assert.ok(select);
+  select.value = "b.txt";
+  const openB = [...harness.document.querySelectorAll("#mission-body button")]
+    .find((node) => node.textContent === "打开文件");
+  assert.ok(openB);
+  openB.click();
+  await waitFor(() => {
+    if (bRequests !== 1) return false;
+    const root = select.parentElement.parentElement;
+    const preview = [...root.children].find((node) => node.tagName === "PRE");
+    return preview && !preview.hidden && preview.textContent === "B content\n";
+  }, "b.txt 预览未显示");
+
+  pendingA.resolve(textResponse("A content\n"));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  fixture.dashboardState.missions[0].updatedAt = 123;
+  await harness.state.intervalCallbacks[0]();
+  const finalSelect = harness.document.querySelector('#mission-body select[aria-label="已归档文件"]');
+  const finalRoot = finalSelect.parentElement.parentElement;
+  const finalPreview = [...finalRoot.children].find((node) => node.tagName === "PRE");
+  assert.ok(finalPreview);
+  assert.equal(finalSelect.value, "b.txt");
+  assert.equal(finalPreview.hidden, false);
+  assert.equal(finalPreview.textContent, "B content\n");
+});
+
+test("待完成的快照打开操作在详情重绘后返回仍实时生效", async (t) => {
+  const fixture = reviewMissionFixture("m-snapshot-pending", "快照待完成 Mission");
+  let pendingB = null;
+  let bRequests = 0;
+  const textResponse = (text) => ({
+    ok: true, status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "text/plain" : null) },
+    text: async () => text,
+    json: async () => text,
+  });
+  const harness = createPublishHarness((target, method) => {
+    const url = new URL(target, "http://localhost/");
+    const pathname = url.pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse(fixture.dashboardState);
+    if (pathname === "/api/missions/m-snapshot-pending" && method === "GET") return jsonResponse(fixture.detail());
+    if (pathname === "/api/missions/m-snapshot-pending/reviews/review-final/snapshot" && method === "GET") {
+      const file = url.searchParams.get("file");
+      if (!file) return jsonResponse(["a.txt", "b.txt"]);
+      if (file === "a.txt") return textResponse("A content\n");
+      bRequests++;
+      return pendingB.promise;
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  const snapshotPreview = () => {
+    const select = harness.document.querySelector('#mission-body select[aria-label="已归档文件"]');
+    if (!select) return {};
+    const root = select.parentElement.parentElement;
+    return { select, preview: [...root.children].find((node) => node.tagName === "PRE") };
+  };
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("快照待完成 Mission")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "快照待完成 Mission");
+  const reviewArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(reviewArchive);
+  reviewArchive.open = true;
+  (await harness.button("浏览验收提交文件")).click();
+  await waitFor(() => snapshotPreview().select?.options.length === 2, "快照文件列表未加载");
+  snapshotPreview().select.value = "a.txt";
+  (await harness.button("打开文件")).click();
+  await waitFor(() => {
+    const { preview } = snapshotPreview();
+    return preview && !preview.hidden && preview.textContent === "A content\n";
+  }, "a.txt 预览未显示");
+
+  snapshotPreview().select.value = "b.txt";
+  pendingB = deferredResponse();
+  (await harness.button("打开文件")).click();
+  await waitFor(() => bRequests === 1, "b.txt 快照请求未发出");
+  fixture.dashboardState.missions[0].canRepublish = true;
+  fixture.dashboardState.missions[0].republishBlockedReason = null;
+  await harness.state.intervalCallbacks[0]();
+  await waitFor(() => {
+    const control = [...harness.document.querySelectorAll("#mission-body button")]
+      .find((node) => node.textContent === "修改需求");
+    return control && control.disabled === false;
+  }, "b.txt 请求期间的详情重绘未完成");
+  assert.equal(snapshotPreview().select.value, "b.txt");
+  assert.equal(snapshotPreview().preview.hidden, true);
+  pendingB.resolve(textResponse("B content\n"));
+  await waitFor(() => {
+    const { select, preview } = snapshotPreview();
+    return select?.value === "b.txt" && preview && !preview.hidden && preview.textContent === "B content\n";
+  }, "重绘后的视图未实时显示返回的 b.txt 内容");
+  fixture.dashboardState.missions[0].updatedAt = 456;
+  await harness.state.intervalCallbacks[0]();
+  assert.equal(snapshotPreview().select.value, "b.txt");
+  assert.equal(snapshotPreview().preview.hidden, false);
+  assert.equal(snapshotPreview().preview.textContent, "B content\n");
+});
+
+test("重绘前发出的快照列表与累计 diff 请求返回后显示在当前评审视图", async (t) => {
+  const fixture = reviewMissionFixture("m-review-pending-requests", "待完成评审请求 Mission");
+  const pendingBrowse = deferredResponse();
+  const pendingDiff = deferredResponse();
+  let browseRequests = 0;
+  let diffRequests = 0;
+  const textResponse = (text) => ({
+    ok: true, status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "text/plain" : null) },
+    text: async () => text,
+    json: async () => text,
+  });
+  const harness = createPublishHarness((target, method) => {
+    const url = new URL(target, "http://localhost/");
+    const pathname = url.pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse(fixture.dashboardState);
+    if (pathname === "/api/missions/m-review-pending-requests" && method === "GET") return jsonResponse(fixture.detail());
+    if (pathname === "/api/missions/m-review-pending-requests/reviews/review-final/diff" && method === "GET") {
+      diffRequests++;
+      return pendingDiff.promise;
+    }
+    if (pathname === "/api/missions/m-review-pending-requests/reviews/review-final/snapshot" && method === "GET") {
+      if (!url.searchParams.get("file")) {
+        browseRequests++;
+        return pendingBrowse.promise;
+      }
+      return textResponse("");
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("待完成评审请求 Mission")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "待完成评审请求 Mission");
+  const reviewArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(reviewArchive);
+  reviewArchive.open = true;
+  (await harness.button("浏览验收提交文件")).click();
+  await waitFor(() => browseRequests === 1, "快照列表请求未发出");
+  (await harness.button("查看累计 diff")).click();
+  await waitFor(() => diffRequests === 1, "累计 diff 请求未发出");
+  fixture.dashboardState.missions[0].canRepublish = true;
+  fixture.dashboardState.missions[0].republishBlockedReason = null;
+  await harness.state.intervalCallbacks[0]();
+  await waitFor(() => {
+    const control = [...harness.document.querySelectorAll("#mission-body button")]
+      .find((node) => node.textContent === "修改需求");
+    return control && control.disabled === false;
+  }, "待完成评审请求期间的详情重绘未完成");
+  pendingBrowse.resolve(jsonResponse(["a.txt", "b.txt"]));
+  pendingDiff.resolve(textResponse("diff --git a/app/example.js b/app/example.js\n+loaded diff\n"));
+  await waitFor(() => {
+    const select = harness.document.querySelector('#mission-body select[aria-label="已归档文件"]');
+    if (!select || select.options.length !== 2 || select.parentElement.hidden) return false;
+    return [...harness.document.querySelectorAll("#mission-body .mission-preview .mission-code")]
+      .some((node) => !node.hidden && node.textContent.includes("loaded diff"));
+  }, "重绘前发出的快照列表或累计 diff 响应未显示在当前视图");
+  const select = harness.document.querySelector('#mission-body select[aria-label="已归档文件"]');
+  assert.equal(select.options.length, 2);
+  assert.equal(select.parentElement.hidden, false);
+  assert.ok(select.value.length > 0);
+  assert.ok([...harness.document.querySelectorAll("#mission-body .mission-preview .mission-code")]
+    .some((node) => !node.hidden && node.textContent.includes("loaded diff")));
+});
+
+test("详情重绘保留验收快照当前选中文件并在打开时请求该文件", async (t) => {
+  const fixture = reviewMissionFixture("m-snapshot-select", "快照选择保留 Mission");
+  let aRequests = 0;
+  let bRequests = 0;
+  const textResponse = (text) => ({
+    ok: true, status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "text/plain" : null) },
+    text: async () => text,
+    json: async () => text,
+  });
+  const harness = createPublishHarness((target, method) => {
+    const url = new URL(target, "http://localhost/");
+    const pathname = url.pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse(fixture.dashboardState);
+    if (pathname === "/api/missions/m-snapshot-select" && method === "GET") return jsonResponse(fixture.detail());
+    if (pathname === "/api/missions/m-snapshot-select/reviews/review-final/snapshot" && method === "GET") {
+      const file = url.searchParams.get("file");
+      if (!file) return jsonResponse(["a.txt", "b.txt"]);
+      if (file === "a.txt") {
+        aRequests++;
+        return textResponse("A content\n");
+      }
+      bRequests++;
+      return textResponse("B content\n");
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  const snapshotState = () => {
+    const select = harness.document.querySelector('#mission-body select[aria-label="已归档文件"]');
+    if (!select) return {};
+    const root = select.parentElement.parentElement;
+    return { select, preview: [...root.children].find((node) => node.tagName === "PRE") };
+  };
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("快照选择保留 Mission")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "快照选择保留 Mission");
+  const reviewArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(reviewArchive);
+  reviewArchive.open = true;
+  (await harness.button("浏览验收提交文件")).click();
+  await waitFor(() => snapshotState().select?.options.length === 2, "快照文件列表未加载");
+  snapshotState().select.value = "a.txt";
+  (await harness.button("打开文件")).click();
+  await waitFor(() => {
+    const { preview } = snapshotState();
+    return aRequests === 1 && preview && !preview.hidden && preview.textContent === "A content\n";
+  }, "a.txt 预览未显示");
+  snapshotState().select.value = "b.txt";
+  fixture.dashboardState.missions[0].canRepublish = true;
+  fixture.dashboardState.missions[0].republishBlockedReason = null;
+  await harness.state.intervalCallbacks[0]();
+  await waitFor(() => {
+    const control = [...harness.document.querySelectorAll("#mission-body button")]
+      .find((node) => node.textContent === "修改需求");
+    return control && control.disabled === false;
+  }, "快照选择后的详情轮询未完成");
+  assert.equal(snapshotState().select.value, "b.txt");
+  assert.equal(snapshotState().preview.hidden, true);
+  (await harness.button("打开文件")).click();
+  await waitFor(() => {
+    const { select, preview } = snapshotState();
+    return bRequests === 1 && select.value === "b.txt" && preview && !preview.hidden
+      && preview.textContent === "B content\n";
+  }, "重绘后打开文件未请求当前选中的 b.txt");
+  assert.equal(aRequests, 1);
+});
+
+test("在途快照响应不覆盖较新的文件选择且重绘保留选择", async (t) => {
+  const fixture = reviewMissionFixture("m-snapshot-inflight", "在途选择 Mission");
+  let pendingA = null;
+  let aRequests = 0;
+  let bRequests = 0;
+  const textResponse = (text) => ({
+    ok: true, status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "text/plain" : null) },
+    text: async () => text,
+    json: async () => text,
+  });
+  const harness = createPublishHarness((target, method) => {
+    const url = new URL(target, "http://localhost/");
+    const pathname = url.pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse(fixture.dashboardState);
+    if (pathname === "/api/missions/m-snapshot-inflight" && method === "GET") return jsonResponse(fixture.detail());
+    if (pathname === "/api/missions/m-snapshot-inflight/reviews/review-final/snapshot" && method === "GET") {
+      const file = url.searchParams.get("file");
+      if (!file) return jsonResponse(["a.txt", "b.txt"]);
+      if (file === "a.txt") {
+        aRequests++;
+        return pendingA.promise;
+      }
+      bRequests++;
+      return textResponse("B content\n");
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  const snapshotState = () => {
+    const select = harness.document.querySelector('#mission-body select[aria-label="已归档文件"]');
+    if (!select) return {};
+    const root = select.parentElement.parentElement;
+    return { select, preview: [...root.children].find((node) => node.tagName === "PRE") };
+  };
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("在途选择 Mission")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "在途选择 Mission");
+  const reviewArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(reviewArchive);
+  reviewArchive.open = true;
+  (await harness.button("浏览验收提交文件")).click();
+  await waitFor(() => snapshotState().select?.options.length === 2, "快照文件列表未加载");
+  snapshotState().select.value = "a.txt";
+  pendingA = deferredResponse();
+  (await harness.button("打开文件")).click();
+  await waitFor(() => aRequests === 1, "a.txt 快照请求未发出");
+  snapshotState().select.value = "b.txt";
+  fixture.dashboardState.missions[0].canRepublish = true;
+  fixture.dashboardState.missions[0].republishBlockedReason = null;
+  await harness.state.intervalCallbacks[0]();
+  await waitFor(() => {
+    const control = [...harness.document.querySelectorAll("#mission-body button")]
+      .find((node) => node.textContent === "修改需求");
+    return control && control.disabled === false;
+  }, "a.txt 请求期间的详情重绘未完成");
+  assert.equal(snapshotState().select.value, "b.txt");
+  assert.equal(snapshotState().preview.hidden, true);
+  pendingA.resolve(textResponse("A content\n"));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(snapshotState().select.value, "b.txt");
+  assert.equal(snapshotState().preview.hidden, true);
+  (await harness.button("打开文件")).click();
+  await waitFor(() => {
+    const { select, preview } = snapshotState();
+    return bRequests === 1 && select.value === "b.txt" && preview && !preview.hidden
+      && preview.textContent === "B content\n";
+  }, "在途响应后再次打开未请求当前选中的 b.txt");
+  assert.equal(aRequests, 1);
+});
+
+test("切换验收快照文件选择后立即隐藏旧正文", async (t) => {
+  const fixture = reviewMissionFixture("m-snapshot-hide", "切换隐藏预览 Mission");
+  const textResponse = (text) => ({
+    ok: true, status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "text/plain" : null) },
+    text: async () => text,
+    json: async () => text,
+  });
+  const harness = createPublishHarness((target, method) => {
+    const url = new URL(target, "http://localhost/");
+    const pathname = url.pathname;
+    if (pathname === "/api/missions" && method === "GET") return jsonResponse(fixture.dashboardState);
+    if (pathname === "/api/missions/m-snapshot-hide" && method === "GET") return jsonResponse(fixture.detail());
+    if (pathname === "/api/missions/m-snapshot-hide/reviews/review-final/snapshot" && method === "GET") {
+      const file = url.searchParams.get("file");
+      if (!file) return jsonResponse(["a.txt", "b.txt"]);
+      return textResponse(file === "a.txt" ? "A content\n" : "B content\n");
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    return jsonResponse({});
+  });
+  t.after(() => harness.close());
+  const snapshotState = () => {
+    const select = harness.document.querySelector('#mission-body select[aria-label="已归档文件"]');
+    if (!select) return {};
+    const root = select.parentElement.parentElement;
+    return { select, preview: [...root.children].find((node) => node.tagName === "PRE") };
+  };
+  harness.document.querySelector("#mission-table-open").click();
+  (await harness.button("切换隐藏预览 Mission")).click();
+  await waitFor(() => harness.document.querySelector("#mission-heading").textContent === "切换隐藏预览 Mission");
+  const reviewArchive = [...harness.document.querySelectorAll("#mission-body details")]
+    .find((node) => node.querySelector("summary")?.textContent?.startsWith("最终验收"));
+  assert.ok(reviewArchive);
+  reviewArchive.open = true;
+  (await harness.button("浏览验收提交文件")).click();
+  await waitFor(() => snapshotState().select?.options.length === 2, "快照文件列表未加载");
+  snapshotState().select.value = "a.txt";
+  snapshotState().select.dispatchEvent(new harness.window.Event("change", { bubbles: true }));
+  (await harness.button("打开文件")).click();
+  await waitFor(() => {
+    const { preview } = snapshotState();
+    return preview && !preview.hidden && preview.textContent === "A content\n";
+  }, "a.txt 正文未显示");
+  snapshotState().select.value = "b.txt";
+  snapshotState().select.dispatchEvent(new harness.window.Event("change", { bubbles: true }));
+  assert.equal(snapshotState().preview.hidden, true, "选中 b.txt 后旧正文未立即隐藏");
+  snapshotState().select.value = "a.txt";
+  snapshotState().select.dispatchEvent(new harness.window.Event("change", { bubbles: true }));
+  assert.equal(snapshotState().preview.hidden, false);
+  assert.equal(snapshotState().preview.textContent, "A content\n");
+});
