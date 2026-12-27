@@ -199,9 +199,17 @@
   margin: 0;
   flex: 0 0 auto;
 }
-.mission-dependency-options { display: grid; gap: 6px; }
-.mission-dependency-option { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-.mission-dependency-option input { width: auto; }
+.mission-dependency-field { min-width: 0; }
+.mission-dependency-field > input[type="search"] { width: 100%; min-width: 0; }
+.mission-dependency-options { display: grid; gap: 6px; min-width: 0; }
+.mission-dependency-option { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; min-width: 0; }
+.mission-dependency-option input { width: auto; flex: 0 0 auto; margin-top: 2px; }
+.mission-dependency-label { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; min-width: 0; }
+.mission-dependency-label .mission-number { margin-right: 0; }
+.mission-dependency-title { min-width: 0; overflow-wrap: anywhere; }
+.mission-dependency-count { font-size: 12px; color: var(--text-light); }
+.mission-dependency-pagination { flex-wrap: wrap; }
+.mission-dependency-page { font-size: 12px; color: var(--text-light); white-space: nowrap; }
 .mission-dialog input, .mission-dialog textarea, .mission-dialog select {
   padding: 7px 10px;
   border: 1px solid var(--border);
