@@ -13,6 +13,12 @@
   };
   const missionProgressFills = document.querySelectorAll("[data-mission-progress-fill]");
   const types = { design: "方案设计", development: "软件开发", acceptance: "SE 验收", commit: "提交", merge: "合并" };
+  const previewCache = new Map();
+  const previewViews = new Map();
+  const snapshotCache = new Map();
+  const snapshotViews = new Map();
+  const reviewDraftCache = new Map();
+  let snapshotRequestId = 0;
   const model = { missions: [], counts: {}, toolApprovals: [], settings: {}, roles: [] };
   let screen = "";
   let roleFilter = "";
@@ -21,8 +27,11 @@
   let detailId = "";
   let detailReviewId = "";
   let detailRequest = 0;
+  let detailFetchTicket = 0;
+  let detailAppliedTicket = 0;
   let detailUpdatedAt = 0;
   let detailDependencies = "";
+  let detailSignature = "";
   let formIdentity = 0;
   let draftSelection = 0;
 
@@ -121,11 +130,24 @@
 
   function missionUrl(id) { return "/api/missions/" + encodeURIComponent(id); }
 
+  function detailSignatureFor(mission) {
+    return JSON.stringify([
+      mission.updatedAt,
+      mission.dependencies || [],
+      mission.canRepublish,
+      mission.republishBlockedReason || "",
+      mission.requirementRevision || 1,
+      mission.followUpMissionId || null,
+      mission.previousMissionId || null,
+    ]);
+  }
+
   function show(name, title) {
     screen = name;
     heading.textContent = title;
     notice.textContent = "";
     body.replaceChildren();
+    pruneDetachedViews();
     if (!dialog.open) dialog.showModal();
   }
 
@@ -764,6 +786,71 @@
     loadDrafts();
   }
 
+  function showRepublishForm(mission) {
+    const followUp = mission.execution === "done";
+    const submitLabel = followUp ? "发布后续 Mission" : "重新发布";
+    const identity = ++formIdentity;
+    show("republish", followUp ? "修改需求并发布后续 Mission" : "修改需求");
+    const form = element("form", { class: "mission-form" });
+    form.noValidate = true;
+    const requirementInput = element("textarea", {
+      name: "requirement", required: "", rows: "4", maxlength: "12000",
+    });
+    const criteriaInput = element("textarea", {
+      name: "criteria", required: "", rows: "3", maxlength: "12000",
+    });
+    requirementInput.value = mission.requirement || "";
+    criteriaInput.value = mission.criteria || "";
+    const formError = element("p", { class: "mission-form-error", role: "alert" });
+    const submit = element("button", { class: "btn-primary", type: "submit" }, submitLabel);
+    const back = button("返回", () => openDetail(mission.id));
+    let writing = false;
+    const isActive = () => identity === formIdentity && screen === "republish" && dialog.open;
+    const sync = () => {
+      submit.disabled = writing;
+      back.disabled = writing;
+    };
+    form.append(
+      hint(followUp
+        ? "将基于该 Mission 发布后续 Mission，原条目保持完成状态与关联"
+        : "重新发布后需求版本为第 " + ((mission.requirementRevision || 1) + 1) + " 版"),
+      label("需求", requirementInput),
+      label("验收标准", criteriaInput),
+      formError,
+      bar(submit, back),
+    );
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (writing || !isActive()) return;
+      notice.textContent = "";
+      formError.textContent = "";
+      writing = true;
+      sync();
+      try {
+        const item = await request(missionUrl(mission.id) + "/republish", "POST", {
+          requirement: requirementInput.value,
+          criteria: criteriaInput.value,
+          expectedRevision: mission.requirementRevision || 1,
+        });
+        if (!isActive()) return;
+        try {
+          await loadDashboard();
+        } catch {
+          // 重新发布已在服务端生效，仪表盘刷新失败由后续轮询恢复。
+        }
+        if (!isActive()) return;
+        await openDetail(item.id);
+      } catch (error) {
+        if (isActive()) formError.textContent = error.message;
+      } finally {
+        writing = false;
+        if (isActive()) sync();
+      }
+    });
+    sync();
+    body.append(form);
+  }
+
   function archive(title, content) {
     return element("details", { class: "mission-archive" }, element("summary", {}, title), content);
   }
@@ -776,9 +863,27 @@
 
   function codePreview(labelText, url) {
     const content = element("pre", { class: "mission-code", hidden: "" });
-    const trigger = button(labelText, async () => {
-      content.textContent = await request(url) || "无差异";
+    const views = previewViews.get(url) || new Set();
+    views.add({ content });
+    previewViews.set(url, views);
+    const cached = previewCache.get(url);
+    if (cached) {
+      content.textContent = cached.text;
       content.hidden = false;
+    }
+    const trigger = button(labelText, async () => {
+      const text = await request(url) || "无差异";
+      previewCache.set(url, { text });
+      const liveViews = previewViews.get(url);
+      if (!liveViews) return;
+      for (const entry of [...liveViews]) {
+        if (!entry.content.isConnected) {
+          liveViews.delete(entry);
+          continue;
+        }
+        entry.content.textContent = text;
+        entry.content.hidden = false;
+      }
     });
     return element("div", { class: "mission-preview" }, trigger, content);
   }
@@ -786,34 +891,170 @@
   function snapshot(base) {
     const files = element("select", { "aria-label": "已归档文件" });
     const content = element("pre", { class: "mission-code", hidden: "" });
-    const viewer = bar(files, button("打开文件", async () => {
+    const applyContent = () => {
+      const state = snapshotCache.get(base) || {};
+      if (typeof state.content === "string" && state.file && state.file === files.value) {
+        content.textContent = state.content;
+        content.hidden = false;
+      } else {
+        content.hidden = true;
+      }
+    };
+    const rememberSelection = () => {
       if (!files.value) return;
-      content.textContent = await request(base + "?file=" + encodeURIComponent(files.value));
-      content.hidden = false;
+      const state = snapshotCache.get(base) || {};
+      if (state.selectedFile !== files.value) {
+        state.selectedFile = files.value;
+        snapshotCache.set(base, state);
+      }
+      applyContent();
+    };
+    files.addEventListener("change", rememberSelection);
+    files.addEventListener("input", rememberSelection);
+    const viewer = bar(files, button("打开文件", async () => {
+      const file = files.value;
+      if (!file) return;
+      const requestId = ++snapshotRequestId;
+      const state = snapshotCache.get(base) || {};
+      state.requestId = requestId;
+      state.pendingFile = file;
+      state.selectedFile = file;
+      snapshotCache.set(base, state);
+      let text;
+      try {
+        text = await request(base + "?file=" + encodeURIComponent(file));
+      } catch (error) {
+        const latestFailure = snapshotCache.get(base);
+        if (latestFailure?.requestId === requestId) {
+          latestFailure.pendingFile = null;
+          snapshotCache.set(base, latestFailure);
+        }
+        throw error;
+      }
+      const latest = snapshotCache.get(base);
+      if (!latest || latest.requestId !== requestId) return;
+      latest.file = file;
+      latest.content = text;
+      latest.pendingFile = null;
+      if (!latest.names) latest.names = [...files.options].map((option) => option.value);
+      snapshotCache.set(base, latest);
+      const liveViews = snapshotViews.get(base);
+      if (!liveViews) return;
+      for (const entry of [...liveViews]) {
+        if (!entry.files.isConnected) {
+          liveViews.delete(entry);
+          continue;
+        }
+        if (entry.files.value !== file) continue;
+        entry.content.textContent = text;
+        entry.content.hidden = false;
+      }
     }));
     viewer.hidden = true;
+    const views = snapshotViews.get(base) || new Set();
+    views.add({ files, content, viewer });
+    snapshotViews.set(base, views);
+    const cached = snapshotCache.get(base);
+    if (cached?.names) {
+      files.replaceChildren(...cached.names.map((name) => element("option", { value: name }, name)));
+      const selected = cached.selectedFile && cached.names.includes(cached.selectedFile)
+        ? cached.selectedFile
+        : cached.pendingFile && cached.names.includes(cached.pendingFile)
+          ? cached.pendingFile
+          : cached.file && cached.names.includes(cached.file) ? cached.file : "";
+      if (selected) files.value = selected;
+      if (typeof cached.content === "string" && cached.file && cached.file === files.value) {
+        content.textContent = cached.content;
+        content.hidden = false;
+      }
+      viewer.hidden = false;
+    }
     return element("div", {},
       button("浏览验收提交文件", async () => {
         const names = await request(base);
-        files.replaceChildren(...names.map((name) => element("option", { value: name }, name)));
-        viewer.hidden = false;
+        const previous = snapshotCache.get(base) || {};
+        const selected = previous.selectedFile && names.includes(previous.selectedFile)
+          ? previous.selectedFile
+          : previous.pendingFile && names.includes(previous.pendingFile)
+            ? previous.pendingFile
+            : previous.file && names.includes(previous.file) ? previous.file : "";
+        snapshotCache.set(base, { ...previous, names, ...(selected && { selectedFile: selected }) });
+        const liveViews = snapshotViews.get(base);
+        if (!liveViews) return;
+        for (const entry of [...liveViews]) {
+          if (!entry.files.isConnected) {
+            liveViews.delete(entry);
+            continue;
+          }
+          entry.files.replaceChildren(...names.map((name) => element("option", { value: name }, name)));
+          if (selected) entry.files.value = selected;
+          if (typeof previous.content === "string" && previous.file && previous.file === entry.files.value) {
+            entry.content.textContent = previous.content;
+            entry.content.hidden = false;
+          } else if (previous.file && previous.file !== entry.files.value) {
+            entry.content.hidden = true;
+          }
+          entry.viewer.hidden = false;
+        }
       }), viewer, content);
+  }
+
+  function syncSnapshotSelections() {
+    for (const [base, views] of snapshotViews) {
+      for (const entry of [...views]) {
+        if (!entry.files.isConnected) {
+          views.delete(entry);
+          continue;
+        }
+        if (!entry.files.value) continue;
+        const state = snapshotCache.get(base) || {};
+        if (state.selectedFile === entry.files.value) continue;
+        state.selectedFile = entry.files.value;
+        snapshotCache.set(base, state);
+      }
+      if (!views.size) snapshotViews.delete(base);
+    }
+  }
+
+  function pruneDetachedViews() {
+    for (const [url, views] of previewViews) {
+      for (const entry of [...views]) {
+        if (!entry.content.isConnected) views.delete(entry);
+      }
+      if (!views.size) previewViews.delete(url);
+    }
+    for (const [base, views] of snapshotViews) {
+      for (const entry of [...views]) {
+        if (!entry.files.isConnected) views.delete(entry);
+      }
+      if (!views.size) snapshotViews.delete(base);
+    }
+  }
+
+  function versionPaths(mission, review) {
+    const revision = review.revision || 1;
+    if (revision === (mission.requirementRevision || 1)) return mission.paths;
+    const archived = (mission.requirementHistory || []).find((entry) => entry.revision === revision);
+    return archived?.paths || mission.paths;
   }
 
   function appendReview(parent, mission, review) {
     parent.append(headingFor(review.kind === "design" ? "方案评审" : "最终验收"));
+    const revision = review.revision || 1;
     if (review.kind === "design") {
       parent.append(hint(review.summary), markdown(review.markdown));
     } else {
-      const designs = mission.reviews.filter((item) => item.kind === "design" && item.createdAt <= review.createdAt);
+      const paths = versionPaths(mission, review);
+      const designs = mission.reviews.filter((item) =>
+        item.kind === "design" && (item.revision || 1) === revision && item.createdAt <= review.createdAt);
       designs.forEach((design, index) => parent.append(archive(
         (design.id === review.designId ? "已通过的设计方案" : "设计文档") + " · " + (index + 1),
         markdown(design.markdown),
       )));
       parent.append(
-        hint("feature 分支 · " + mission.paths.feature),
+        hint("feature 分支 · " + paths.feature),
         hint("验收提交 · " + review.head),
-        hint("开发 worktree · " + mission.paths.development),
+        hint("开发 worktree · " + paths.development),
         hint("SE 验收 · " + review.acceptanceNote),
         hint("测试结果 · " + review.tests),
         codePreview("查看累计 diff", missionUrl(mission.id) + "/reviews/" + review.id + "/diff"),
@@ -822,10 +1063,18 @@
       if (review.roundBase !== review.base) {
         parent.append(codePreview("查看本轮 diff", missionUrl(mission.id) + "/reviews/" + review.id + "/diff?round=1"));
       }
-      const logs = mission.reviews.filter((item) => item.kind === "final").map((item) => item.head);
+      const logs = mission.reviews.filter((item) => item.kind === "final" && (item.revision || 1) === revision)
+        .map((item) => item.head);
       parent.append(archive("历轮提交", element("pre", { class: "mission-code" }, logs.join("\n"))));
     }
+    const draftKey = mission.id + ":" + review.id;
+    if (review.superseded) {
+      reviewDraftCache.delete(draftKey);
+      parent.append(hint("已被重新发布取代，旧版评审待办已失效"));
+      return;
+    }
     if (review.decision) {
+      reviewDraftCache.delete(draftKey);
       const label = review.decisionSource === "automatic"
         ? "免评审 · 自动通过"
         : (review.decision === "pass" ? "已通过" : "已打回") + (review.comment ? " · " + review.comment : "");
@@ -834,47 +1083,95 @@
     }
     async function decide(decision, comment = "") {
       await request(missionUrl(mission.id) + "/reviews/" + review.id, "POST", { decision, comment });
+      reviewDraftCache.delete(draftKey);
       await openPermissions();
     }
+    const draft = reviewDraftCache.get(draftKey) || {};
     const note = element("textarea", { "aria-label": "打回意见", rows: "3", placeholder: "填写打回意见" });
+    note.value = draft.comment || "";
+    const rememberDraft = (changes) => {
+      reviewDraftCache.set(draftKey, { ...(reviewDraftCache.get(draftKey) || {}), ...changes });
+    };
+    note.addEventListener("input", () => { rememberDraft({ comment: note.value }); });
     const sendBack = bar(note, button("确认打回", () => decide("return", note.value)));
-    sendBack.hidden = true;
+    sendBack.hidden = draft.open !== true;
     parent.append(bar(
       button("Pass", () => decide("pass"), "primary"),
-      button("打回", () => { sendBack.hidden = false; note.focus(); }),
+      button("打回", () => {
+        sendBack.hidden = false;
+        rememberDraft({ open: true, comment: note.value });
+        note.focus();
+      }),
     ), sendBack);
   }
 
-  async function openDetail(id, reviewId) {
+  async function openDetail(id, reviewId, options = {}) {
+    const background = options.background === true;
     const targetScreen = reviewId ? "review" : "detail";
     const targetReviewId = reviewId || "";
-    const requestIdentity = ++detailRequest;
-    show(targetScreen, reviewId ? "Permission Table" : "Mission 详情");
+    const requestIdentity = background ? detailRequest : ++detailRequest;
+    if (!background) show(targetScreen, reviewId ? "Permission Table" : "Mission 详情");
     detailId = id;
     detailReviewId = targetReviewId;
     const isCurrentDetail = () => dialog.open && screen === targetScreen && detailId === id
       && detailReviewId === targetReviewId && detailRequest === requestIdentity;
+    const fetchTicket = ++detailFetchTicket;
     let mission;
     try {
       mission = await request(missionUrl(id));
     } catch (error) {
-      if (isCurrentDetail()) notice.textContent = error.message;
+      if (!background && isCurrentDetail()) notice.textContent = error.message;
       return;
     }
     if (!isCurrentDetail()) return;
+    if (background && fetchTicket <= detailAppliedTicket) return;
+    detailAppliedTicket = Math.max(detailAppliedTicket, fetchTicket);
+    const openArchives = background
+      ? new Set([...body.querySelectorAll("details")]
+        .filter((node) => node.open)
+        .map((node) => node.querySelector("summary")?.textContent || ""))
+      : new Set();
+    if (background) {
+      syncSnapshotSelections();
+      notice.textContent = "";
+      body.replaceChildren();
+      pruneDetachedViews();
+    }
     detailUpdatedAt = mission.updatedAt;
     detailDependencies = JSON.stringify(mission.dependencies || []);
+    detailSignature = detailSignatureFor(mission);
     heading.textContent = mission.title;
+    const republishControls = [];
+    if (!reviewId) {
+      if (mission.followUpMissionId) {
+        republishControls.push(button("查看后续 Mission", () => openDetail(mission.followUpMissionId)));
+      } else {
+        const modify = button("修改需求", () => showRepublishForm(mission));
+        if (!mission.canRepublish) {
+          modify.disabled = true;
+          if (mission.republishBlockedReason) modify.title = mission.republishBlockedReason;
+        }
+        republishControls.push(modify);
+      }
+      if (mission.previousMissionId) {
+        republishControls.push(button("查看原 Mission", () => openDetail(mission.previousMissionId)));
+      }
+    }
     body.append(bar(
       button(reviewId ? "返回待办" : "返回 Mission Table", reviewId ? openPermissions : () => openList()),
       sessionButton(mission.sessionId),
       !mission.sessionId ? button("修改目标", () => showForm(mission)) : null,
+      ...republishControls,
     ));
     body.append(
       hint(displayStatus(mission) + (mission.error ? " · " + mission.error : "")),
       hint(mission.repo.directory + " @ " + mission.repo.branch),
       hint("免评审：" + (mission.skipHumanReview ? "已开启" : "已关闭")),
+      hint("需求版本 · 第 " + (mission.requirementRevision || 1) + " 版"),
     );
+    if (!reviewId && mission.canRepublish === false && mission.republishBlockedReason) {
+      body.append(hint(mission.republishBlockedReason));
+    }
     if (mission.execution === "blocked" && mission.sessionId) {
       body.append(hint("阻塞时可在会话中发送处理意见，发送消息将重试当前阶段"));
     }
@@ -915,14 +1212,41 @@
     }
     if (mission.cleanup) body.append(hint(mission.cleanup + (mission.cleanupError ? " · " + mission.cleanupError : "")));
     if (mission.devTreeReady) body.append(hint("开发 worktree · " + mission.paths.development));
-    body.append(archive("需求与验收标准", markdown(mission.requirement + "\n\n" + mission.criteria)));
-    for (const review of mission.reviews) {
+    const revision = mission.requirementRevision || 1;
+    body.append(archive("需求与验收标准 · 第 " + revision + " 版", markdown(mission.requirement + "\n\n" + mission.criteria)));
+    const history = Array.isArray(mission.requirementHistory) ? [...mission.requirementHistory] : [];
+    history.sort((left, right) => left.revision - right.revision);
+    for (const entry of history) {
+      const section = element("div");
+      if (entry.paths) {
+        section.append(
+          hint("feature 分支 · " + entry.paths.feature),
+          hint("开发 worktree · " + entry.paths.development),
+        );
+      }
+      section.append(markdown((entry.requirement || "") + "\n\n" + (entry.criteria || "")));
+      for (const review of mission.reviews.filter((item) => (item.revision || 1) === entry.revision)) {
+        const reviewSection = element("div");
+        appendReview(reviewSection, mission, review);
+        section.append(archive(
+          (review.kind === "design" ? "设计方案" : "最终验收") + " · " + new Date(review.createdAt).toLocaleString(),
+          reviewSection,
+        ));
+      }
+      body.append(archive("历史版本 · 第 " + entry.revision + " 版", section));
+    }
+    for (const review of mission.reviews.filter((item) => (item.revision || 1) === revision)) {
       const section = element("div");
       appendReview(section, mission, review);
       body.append(archive((review.kind === "design" ? "设计方案" : "最终验收") + " · " + new Date(review.createdAt).toLocaleString(), section));
     }
     body.append(archive("执行记录", element("ol", { class: "mission-events" },
       ...mission.history.map((entry) => element("li", {}, new Date(entry.timestamp).toLocaleString() + " · " + entry.text)))));
+    if (background) {
+      for (const node of body.querySelectorAll("details")) {
+        if (openArchives.has(node.querySelector("summary")?.textContent || "")) node.open = true;
+      }
+    }
   }
 
   async function openPermissions() {
@@ -970,10 +1294,12 @@
     await loadDashboard();
     if (!dialog.open) return;
     if (screen === "list" && listSignature !== JSON.stringify(model.missions)) renderList();
-    if (screen === "detail" && !body.querySelector("details[open]")) {
+    if (screen === "detail") {
       const current = model.missions.find((item) => item.id === detailId);
-      if (current && (current.updatedAt > detailUpdatedAt ||
-        JSON.stringify(current.dependencies || []) !== detailDependencies)) await openDetail(detailId);
+      if (current && detailSignatureFor(current) !== detailSignature) {
+        const targetDetailId = detailId;
+        await openDetail(targetDetailId, undefined, { background: true });
+      }
     }
     if (screen === "review") {
       const pending = model.missions.find((item) => item.id === detailId)?.review;

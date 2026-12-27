@@ -142,6 +142,10 @@
   color: var(--error-text);
   overflow-wrap: anywhere;
 }
+.mission-form-error:not(:empty) {
+  color: var(--error-text);
+  overflow-wrap: anywhere;
+}
 .mission-hint { color: var(--text); font-size: 13px; margin: 5px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 .mission-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
 .mission-actions textarea { flex: 1 1 15rem; }

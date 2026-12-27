@@ -744,4 +744,132 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   assert.equal((await request("/api/missions/drafts/" + failDraft.id)).status, 404);
   assert.ok(draftRow("Keep draft"));
   assert.equal(field("requirement").value, "keep after failed delete");
+
+  git(repo, ["branch", "republish-target", "main"]);
+  const republishOriginal = await json("/api/missions", "POST", {
+    title: "Republish UI demo",
+    requirement: "Old UI requirement",
+    criteria: "Old UI criteria",
+    directory: repo,
+    branch: "republish-target",
+    dependencyIds: [published.id],
+  });
+  assert.equal(republishOriginal.requirementRevision, 1);
+  assert.equal(republishOriginal.canRepublish, true);
+  let republishMission = await waitMission(republishOriginal.id, (mission) =>
+    mission.canRepublish === true && mission.execution === "review" && mission.reviews.length > 0);
+  const oldRepublishReviewId = republishMission.reviews.at(-1).id;
+  const republishRoute = "/api/missions/" + republishOriginal.id + "/republish";
+  for (const headers of [
+    { "Content-Type": "application/json" },
+    { "Content-Type": "application/json", "x-internal-token": process.env.PERMISSION_INTERNAL_TOKEN },
+  ]) {
+    const response = await fetch(base + republishRoute, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ requirement: "No auth", criteria: "No auth", expectedRevision: 1 }),
+    });
+    assert.equal(response.status, 401);
+    assert.ok((await response.json()).error);
+  }
+  const missingRepublish = await request("/api/missions/missing/republish", "POST", {
+    requirement: "Missing", criteria: "Missing", expectedRevision: 1,
+  });
+  assert.equal(missingRepublish.status, 404);
+  assert.ok((await missingRepublish.json()).error);
+  for (const payload of [
+    undefined, {}, { requirement: "x", criteria: "y", expectedRevision: 0 },
+    { requirement: "x", criteria: "y", expectedRevision: "1" },
+    { requirement: "", criteria: "y", expectedRevision: 1 },
+    { requirement: "x", criteria: "y".repeat(12001), expectedRevision: 1 },
+  ]) {
+    const response = await request(republishRoute, "POST", payload);
+    assert.equal(response.status, 400, JSON.stringify(payload));
+    assert.ok((await response.json()).error);
+  }
+  const sameRepublish = await request(republishRoute, "POST", {
+    requirement: "Old UI requirement", criteria: "Old UI criteria", expectedRevision: 1,
+  });
+  assert.equal(sameRepublish.status, 409);
+  assert.match((await sameRepublish.json()).error, /未变化/);
+  const staleRepublish = await request(republishRoute, "POST", {
+    requirement: "Stale requirement", criteria: "Stale criteria", expectedRevision: 2,
+  });
+  assert.equal(staleRepublish.status, 409);
+  assert.match((await staleRepublish.json()).error, /版本/);
+
+  let republishDashboardFetches = 0;
+  const fetchWithRepublishCount = dom.window.fetch;
+  dom.window.fetch = (url, options) => {
+    const pathname = new URL(String(url), base).pathname;
+    if (pathname === "/api/missions" && String(options?.method || "GET").toUpperCase() === "GET") {
+      republishDashboardFetches++;
+    }
+    return fetchWithRepublishCount(url, options);
+  };
+  document.querySelector("#permission-table-open").click();
+  await until(() => document.querySelector("#mission-heading").textContent === "Permission Table"
+    && document.querySelector("#mission-body").textContent.includes("Republish UI demo"),
+  "old pending review not listed before republish");
+  document.querySelector("#mission-table-open").click();
+  await until(() => document.querySelector("#mission-heading").textContent === "Mission Table", "list did not reopen");
+  await until(() => rowFor("Republish UI demo"), "republish row missing");
+  (await buttonWith("Republish UI demo")).click();
+  await until(() => document.querySelector("#mission-heading").textContent === "Republish UI demo"
+    && document.querySelector("#mission-body").textContent.includes("修改需求"), "republish detail missing");
+  const modifyRequirement = await buttonWith("修改需求");
+  assert.equal(modifyRequirement.disabled, false);
+  modifyRequirement.click();
+  await until(() => document.querySelector("#mission-heading").textContent === "修改需求"
+    && field("requirement") && field("criteria"), "republish form missing");
+  assert.equal(field("requirement").value, "Old UI requirement");
+  assert.equal(field("criteria").value, "Old UI criteria");
+  field("requirement").value = "";
+  field("criteria").value = "Edited criteria preserved";
+  (await buttonWith("重新发布")).click();
+  await until(() => document.querySelector("#mission-body .mission-form-error")?.textContent.length > 0,
+    "republish form error missing");
+  assert.match(document.querySelector("#mission-body .mission-form-error").textContent, /需求/);
+  assert.equal(document.querySelector("#mission-error").textContent, "");
+  assert.equal(field("requirement").value, "");
+  assert.equal(field("criteria").value, "Edited criteria preserved");
+  await until(() => {
+    const control = [...document.querySelectorAll("#mission-body button")].find((item) => item.textContent === "重新发布");
+    return control && control.disabled === false;
+  }, "republish button not re-enabled after failure");
+  field("requirement").value = "Updated UI requirement";
+  field("criteria").value = "Updated UI criteria";
+  const republishFetchesBefore = republishDashboardFetches;
+  (await buttonWith("重新发布")).click();
+  await until(() => document.querySelector("#mission-heading").textContent === "Republish UI demo"
+    && document.querySelector("#mission-body").textContent.includes("需求版本 · 第 2 版"),
+  "republish did not return to updated detail");
+  assert.ok(republishDashboardFetches > republishFetchesBefore, "dashboard not refreshed after republish");
+  await json("/api/missions/" + republishOriginal.id + "/review-policy", "PATCH", { skipHumanReview: true });
+  const republished = await json("/api/missions/" + republishOriginal.id);
+  assert.equal(republished.requirementRevision, 2);
+  assert.equal(republished.requirement, "Updated UI requirement");
+  assert.equal(republished.criteria, "Updated UI criteria");
+  assert.equal(republished.number, republishOriginal.number);
+  assert.equal(republished.requirementHistory.length, 1);
+  assert.equal(republished.requirementHistory[0].requirement, "Old UI requirement");
+  const oldReviewAfterRepublish = republished.reviews.find((review) => review.id === oldRepublishReviewId);
+  assert.equal(oldReviewAfterRepublish.superseded, true);
+  assert.equal(oldReviewAfterRepublish.revision, 1);
+  await waitUntil(async () => {
+    const data = await json("/api/missions");
+    const item = data.missions.find((entry) => entry.id === republishOriginal.id);
+    return item && !item.review;
+  }, "old pending review still effective after republish");
+  document.querySelector("#permission-table-open").click();
+  await until(() => {
+    const text = document.querySelector("#mission-body").textContent;
+    const badges = [...document.querySelectorAll("[data-permission-count]")];
+    return document.querySelector("#mission-heading").textContent === "Permission Table"
+      && text.includes("暂无待评审 Mission") && !text.includes("Republish UI demo")
+      && badges.every((badge) => badge.hidden === true);
+  }, "Permission Table still lists old republished todo");
+  const republishDone = await waitMission(republishOriginal.id, (mission) => mission.execution === "done");
+  assert.equal(republishDone.status, "已完成");
+  assert.equal(republishDone.requirementRevision, 2);
 });

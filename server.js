@@ -484,6 +484,7 @@ app.use(createAccessGate(access));
 app.use("/api/tool-result", express.json({ limit: "100mb" }));
 app.use("/api/missions/mcp", express.json({ limit: "512kb" }));
 app.use("/api/missions/drafts", express.json({ limit: "512kb" }));
+app.use("/api/missions", express.json({ limit: "512kb" }));
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
 // Markdown 使用同源浏览器资源，仅提供页面用到的文件。
