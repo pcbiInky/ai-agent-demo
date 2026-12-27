@@ -16,6 +16,10 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   const command = path.join(temp, "mission-cli.js");
   fs.writeFileSync(command, "#!/usr/bin/env node\nrequire(" + JSON.stringify(fixture) + ");\n", { mode: 0o700 });
   process.env.CODEX_CLI_COMMAND = command;
+  const codexHome = path.join(temp, "codex-home");
+  fs.mkdirSync(codexHome, { recursive: true });
+  process.env.CODEX_HOME = codexHome;
+  process.env.CODEX_SQLITE_HOME = codexHome;
   process.env.MISSION_DB_PATH = ":memory:";
   process.env.WORKSPACE_BROWSER_ROOTS = temp;
   process.env.PORT = "0";
@@ -24,7 +28,7 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   const invoke = require("../invoke");
   invoke.initMcpRegistrations = () => {};
   invoke.cleanupMcpRegistrations = () => {};
-  const { serverInstance, closeServer } = require("../server");
+  const { serverInstance, closeServer, __test: serverTest } = require("../server");
   const sessionIds = new Set();
   t.after(() => {
     closeServer();
@@ -354,6 +358,63 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
     }
     assert.fail(message);
   }
+  async function memberRuntimeMetrics(sessionId, roleId) {
+    const { members } = await json("/api/sessions/" + sessionId + "/members");
+    return members.find((member) => member.id === roleId)?.runtimeMetrics || null;
+  }
+  async function sseRoleMetrics(sessionId) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 250);
+    let text = "";
+    try {
+      const response = await fetch(base + "/api/events?sessionId=" + encodeURIComponent(sessionId) + "&afterSeq=0", {
+        headers: { "x-access-token": process.env.ACCESS_TOKEN },
+        signal: controller.signal,
+      });
+      assert.equal(response.status, 200);
+      const reader = response.body.getReader();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        text += Buffer.from(value).toString("utf8");
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+    }
+    const events = [];
+    for (const block of text.split("\n\n")) {
+      const lines = block.split("\n");
+      const event = lines.find((line) => line.startsWith("event: "))?.slice(7);
+      const data = lines.find((line) => line.startsWith("data: "))?.slice(6);
+      if (event === "role-metrics" && data) events.push(JSON.parse(data));
+    }
+    return events;
+  }
+  function appendCodexTokenCount(file, { contextTokens, totalTokens, modelContextWindow = 200000 }) {
+    assert.ok(fs.existsSync(file), "missing Codex rollout " + file);
+    const entry = {
+      timestamp: new Date().toISOString(),
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: {
+          last_token_usage: { total_tokens: contextTokens },
+          total_token_usage: { total_tokens: totalTokens },
+          model_context_window: modelContextWindow,
+        },
+      },
+    };
+    fs.appendFileSync(file, JSON.stringify(entry) + "\n");
+  }
+  async function waitForCodexMetrics(sessionId, expectedContextTokens, message) {
+    return waitUntil(async () => {
+      const metrics = await memberRuntimeMetrics(sessionId, codex.id);
+      return metrics?.contextTokens === expectedContextTokens ? metrics : null;
+    }, message);
+  }
   for (const value of ["true", 1, null]) {
     const invalidPublish = await request("/api/missions", "POST", {
       title: "Invalid policy", requirement: "Change", criteria: "Done",
@@ -391,6 +452,52 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   assert.equal(design.reviews.at(-1).markdown, "# Fixture plan");
   assert.deepEqual(published.dependencyIds, []);
   assert.deepEqual(published.dependencies, []);
+  const designSessionId = design.sessionId;
+  const designMetrics = await waitForCodexMetrics(designSessionId, 1200, "design Codex ctx not reported");
+  assert.equal(designMetrics.modelContextWindow, 200000);
+  assert.equal(designMetrics.totalTokens, 3000);
+  const designSse = (await sseRoleMetrics(designSessionId)).filter((event) => event.roleId === codex.id);
+  assert.ok(designSse.length > 0, "design role-metrics SSE missing");
+  assert.equal(designSse.at(-1).metrics.contextTokens, 1200);
+  assert.equal(designSse.at(-1).metrics.modelContextWindow, 200000);
+  const sessionsDirectory = path.join(codexHome, "sessions");
+  const designRollout = fs.readdirSync(sessionsDirectory, { recursive: true })
+    .map((name) => path.join(sessionsDirectory, name))
+    .find((file) => file.endsWith(".jsonl")
+      && fs.readFileSync(file, "utf8").includes('"total_tokens":1200'));
+  assert.ok(designRollout, "design rollout missing");
+  appendCodexTokenCount(designRollout, { contextTokens: 7800, totalTokens: 15000 });
+  const refreshResult = await json("/api/sessions/" + designSessionId + "/runtime-metrics/refresh", "POST", {});
+  const refreshedCodex = refreshResult.refreshed.find((item) => item.roleId === codex.id);
+  assert.equal(refreshedCodex.metrics.contextTokens, 7800);
+  assert.equal(refreshedCodex.metrics.totalTokens, 15000);
+  assert.equal(refreshedCodex.metrics.modelContextWindow, 200000);
+  assert.deepEqual(refreshedCodex.metrics.usageWindows.map((window) => window.key), ["5h", "week"]);
+  assert.equal(refreshedCodex.metrics.usageWindows[0].usedPercent, 75);
+  assert.equal(refreshedCodex.metrics.usageWindows[1].usedPercent, 50);
+  const refreshedMetrics = await waitForCodexMetrics(designSessionId, 7800, "refresh did not reread Mission thread");
+  assert.equal(refreshedMetrics.totalTokens, 15000);
+  const refreshedSse = (await sseRoleMetrics(designSessionId)).filter((event) => event.roleId === codex.id);
+  assert.equal(refreshedSse.at(-1).metrics.contextTokens, 7800);
+  assert.equal(refreshedSse.at(-1).metrics.modelContextWindow, 200000);
+  const appServerStarted = path.join(temp, "app-server-started");
+  process.env.MISSION_CLI_APP_SERVER_STARTED_FILE = appServerStarted;
+  process.env.MISSION_CLI_APP_SERVER_DELAY_MS = "300";
+  const pendingRefresh = json("/api/sessions/" + designSessionId + "/runtime-metrics/refresh", "POST", {});
+  await waitUntil(() => fs.existsSync(appServerStarted), "delayed refresh app-server did not start");
+  serverTest.updateRoleRuntimeMetrics(designSessionId, codex.id, {
+    contextTokens: 4321, totalTokens: 6000, modelContextWindow: 200000,
+  });
+  const racedRefresh = await pendingRefresh;
+  delete process.env.MISSION_CLI_APP_SERVER_STARTED_FILE;
+  delete process.env.MISSION_CLI_APP_SERVER_DELAY_MS;
+  const racedCodex = racedRefresh.refreshed.find((item) => item.roleId === codex.id);
+  assert.equal(racedCodex.metrics.contextTokens, 4321);
+  assert.equal(racedCodex.metrics.totalTokens, 6000);
+  assert.equal(racedCodex.metrics.modelContextWindow, 200000);
+  assert.equal(racedCodex.metrics.usageWindows.length, 2);
+  const racedMetrics = await waitForCodexMetrics(designSessionId, 4321, "stale refresh overwrote new thread metrics");
+  assert.equal(racedMetrics.totalTokens, 6000);
   const gate = await json("/api/missions", "POST", {
     title: "Gate demo", requirement: "Blocked by HTTP demo", criteria: "Waits",
     directory: repo, branch: "target", dependencyIds: [published.id],
@@ -518,6 +625,12 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   assert.match(document.querySelector("#mission-body").textContent, /Fixture plan/);
   pass.click();
   const final = await wait((mission) => mission.status === "完成待铲屎官验收");
+  const nextStageMetrics = await waitForCodexMetrics(designSessionId, 3400, "next Mission stage ctx not updated");
+  assert.equal(nextStageMetrics.modelContextWindow, 200000);
+  assert.equal(nextStageMetrics.totalTokens, 9000);
+  const nextStageSse = (await sseRoleMetrics(designSessionId)).filter((event) => event.roleId === codex.id);
+  assert.equal(nextStageSse.at(-1).metrics.contextTokens, 3400);
+  assert.equal(nextStageSse.at(-1).metrics.modelContextWindow, 200000);
   const review = route + "/reviews/" + final.reviews.at(-1).id;
   assert.match(await (await request(review + "/diff")).text(), /delivered/);
   assert.deepEqual(await json(review + "/snapshot"), ["tracked.txt"]);

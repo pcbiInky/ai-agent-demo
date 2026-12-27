@@ -3245,3 +3245,27 @@ test("first dispatch after republish or follow-up rejects repository identity ch
     assert.equal(mission.history.length, before.historyLength + 1);
   }
 });
+
+test("codexThreadId distinguishes ordinary sessions, missions without threads and other CLIs", (t) => {
+  const fix = fixture(t, async () => ({}));
+  const id = fix.mission.id;
+  const db = new DatabaseSync(fix.storage);
+  const row = db.prepare("SELECT data FROM mission WHERE id = ?").get(id);
+  const data = JSON.parse(row.data);
+  data.sessionId = "mission-session";
+  data.contexts = {
+    codexRole: { key: "codex:/worktree", id: "codex-thread" },
+    claudeRole: { key: "claude:/worktree", id: "claude-thread" },
+    legacyRole: { id: "legacy-thread" },
+  };
+  db.prepare("UPDATE mission SET session_id = ?, data = ? WHERE id = ?")
+    .run("mission-session", JSON.stringify(data), id);
+  db.close();
+  const workflow = fix.reload();
+  assert.equal(workflow.codexThreadId("ordinary-session", "codexRole"), undefined);
+  assert.equal(workflow.codexThreadId("", "codexRole"), undefined);
+  assert.equal(workflow.codexThreadId("mission-session", "codexRole"), "codex-thread");
+  assert.equal(workflow.codexThreadId("mission-session", "legacyRole"), "legacy-thread");
+  assert.equal(workflow.codexThreadId("mission-session", "claudeRole"), null);
+  assert.equal(workflow.codexThreadId("mission-session", "missingRole"), null);
+});

@@ -228,6 +228,8 @@ const parentReturnQueues = new Map();
 const parentReturnProcessors = new Map();
 // browserSessionId:roleId -> 角色运行时指标（内存缓存）
 const roleRuntimeMetrics = new Map();
+// browserSessionId:roleId -> 线程指标变更计数，用于丢弃异步刷新得到的旧线程指标
+const roleRuntimeMetricsVersions = new Map();
 // sessionId -> 最近的 Skill 路由命中记录
 const recentSkillTraces = new Map();
 const MAX_SKILL_TRACE_PER_SESSION = 20;
@@ -759,18 +761,38 @@ function emitSSE(sessionId, event, data) {
 }
 
 // ── 角色运行时指标更新 ────────────────────────────────────
+const THREAD_METRIC_FIELDS = ["contextTokens", "totalTokens", "modelContextWindow", "contextCompactedAt"];
+
+function hasThreadMetricFields(metrics) {
+  return Boolean(metrics)
+    && THREAD_METRIC_FIELDS.some((field) => metrics[field] !== undefined && metrics[field] !== null);
+}
+
+function stripThreadMetricFields(metrics) {
+  const stripped = { ...(metrics || {}) };
+  for (const field of THREAD_METRIC_FIELDS) delete stripped[field];
+  return stripped;
+}
+
 function updateRoleRuntimeMetrics(sessionId, roleId, patch) {
   const key = `${sessionId}:${roleId}`;
   const existing = roleRuntimeMetrics.get(key) || sessionStore.getMemberRuntimeMetrics(sessionId, roleId) || {};
   const role = roleStore.getRoleById(roleId);
-  const effectivePatch = role?.cli === "qodercn"
-    ? mergeQodercnContextMetrics(existing, patch)
-    : patch;
   // null 占位字段不参与合并：额度刷新（如 dsh 余额）会带 contextTokens: null，
   // 不能覆盖 ACP usage_update 已上报的 ctx 指标
+  const incoming = {};
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (v !== null) incoming[k] = v;
+  }
+  const effectivePatch = role?.cli === "qodercn"
+    ? mergeQodercnContextMetrics(existing, incoming)
+    : incoming;
   const sanitized = {};
   for (const [k, v] of Object.entries(effectivePatch || {})) {
     if (v !== null) sanitized[k] = v;
+  }
+  if (hasThreadMetricFields(sanitized)) {
+    roleRuntimeMetricsVersions.set(key, (roleRuntimeMetricsVersions.get(key) || 0) + 1);
   }
   const updated = { ...existing, ...sanitized, updatedAt: Date.now() };
   roleRuntimeMetrics.set(key, updated);
@@ -793,9 +815,33 @@ async function refreshSessionRoleMetrics(sessionId) {
     const role = roleStore.getRoleById(roleId);
     if (!role) continue;
 
-    const providerSessionId = sessionStore.getProviderSessionId(sessionId, roleId);
+    let providerSessionId;
+    let missionCodexThread = false;
+    const key = `${sessionId}:${roleId}`;
+    if (role.cli === "codex" && missionWorkflow) {
+      const threadId = missionWorkflow.codexThreadId(sessionId, roleId);
+      if (threadId !== undefined) {
+        missionCodexThread = true;
+        providerSessionId = threadId;
+      }
+    }
+    if (!missionCodexThread) {
+      providerSessionId = sessionStore.getProviderSessionId(sessionId, roleId);
+    }
+    const metricsVersion = roleRuntimeMetricsVersions.get(key) || 0;
     const metrics = await getRoleCardMetrics(role, { providerSessionId });
-    const updated = updateRoleRuntimeMetrics(sessionId, roleId, metrics);
+    let patch = metrics;
+    if (role.cli === "codex") {
+      const latestVersion = roleRuntimeMetricsVersions.get(key) || 0;
+      const threadSwitched = missionCodexThread
+        && missionWorkflow.codexThreadId(sessionId, roleId) !== providerSessionId;
+      if (latestVersion !== metricsVersion || threadSwitched) {
+        // 刷新期间已有新的线程指标上报，或 Mission 已保存到新线程：
+        // 只合并本次刷新的额度字段，避免旧线程用量覆盖新阶段。
+        patch = stripThreadMetricFields(metrics);
+      }
+    }
+    const updated = updateRoleRuntimeMetrics(sessionId, roleId, patch);
     refreshed.push({ roleId, metrics: updated });
   }
 
@@ -2296,6 +2342,8 @@ module.exports = {
     invokeChainCallers,
     invokeQueues,
     enqueueInvoke,
+    updateRoleRuntimeMetrics,
+    refreshSessionRoleMetrics,
     emitSSE,
     setActiveThinking,
     listActiveThinking,
