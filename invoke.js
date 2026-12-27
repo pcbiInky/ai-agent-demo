@@ -5,7 +5,7 @@ const path = require("path");
 const fs = require("fs");
 const os = require("os");
 const { buildSkillTypeInjection } = require("./skill-loader");
-const { getCodexRoleCardMetrics } = require("./lib/codex-metrics");
+const { getCodexRoleCardMetrics, getCodexThreadMetrics } = require("./lib/codex-metrics");
 const { getRoleCardMetrics } = require("./lib/role-metrics");
 const { buildQodercnContextMetrics } = require("./lib/qodercn-metrics");
 const { resolveCliInvocation } = require("./lib/cli-invocation");
@@ -930,8 +930,8 @@ function invoke(cli, prompt, sessionId, options = {}) {
       clearTimeout(killTimer);
       cleanupPermissionArtifacts();
 
-      // Codex: 通过 lib/codex-metrics.js 获取完整角色卡片指标
-      // rate limits 走 app-server，thread token usage 走 local-fallback
+      // Codex: 普通会话通过 lib/codex-metrics.js 获取完整角色卡片指标；Mission 阶段只读取本地线程 rollout；
+      // 讨论模式不读取或写入阶段指标。
       if (!missionRun && !discussionMode && cli === "codex" && reportedSessionId && onRuntimeEvent) {
         try {
           const allMetrics = await getCodexRoleCardMetrics(reportedSessionId);
@@ -970,6 +970,23 @@ function invoke(cli, prompt, sessionId, options = {}) {
             onRuntimeEvent({ type: "metrics", sessionId: null, timestamp: Date.now(), data });
           }
         } catch { /* ignore metrics errors */ }
+      }
+      if (missionRun && cli === "codex" && onRuntimeEvent) {
+        // 首次启动未报告 thread_id 时无法定位 rollout，跳过采集；
+        // 续跑未再次报告时沿用传入的真实线程 ID。
+        const threadId = reportedSessionId || (isResume ? sessionId : null);
+        if (threadId) {
+          try {
+            const threadMetrics = await getCodexThreadMetrics(threadId);
+            const data = {};
+            for (const key of ["contextTokens", "modelContextWindow", "totalTokens", "contextCompactedAt"]) {
+              if (threadMetrics[key] != null) data[key] = threadMetrics[key];
+            }
+            if (Object.keys(data).length > 0) {
+              onRuntimeEvent({ type: "metrics", sessionId: null, timestamp: Date.now(), data });
+            }
+          } catch { /* ignore metrics errors */ }
+        }
       }
 
       if (!missionRun && !discussionMode && cli === "qodercn" && typeof onRuntimeEvent === "function") {

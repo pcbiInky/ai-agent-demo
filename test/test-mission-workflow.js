@@ -8,7 +8,7 @@ const { test } = require("node:test");
 const { setTimeout: delay } = require("node:timers/promises");
 const { DatabaseSync } = require("node:sqlite");
 const { createMissionWorkflow } = require("../lib/mission-workflow");
-const { missionPrompt } = require("../lib/mission-routes");
+const { missionPrompt, missionDiscussionPrompt } = require("../lib/mission-routes");
 const { git, commit } = require("../lib/mission-git");
 
 function throwsStatus(fn, status, pattern) {
@@ -2497,6 +2497,196 @@ test("pending discussions survive restart and stale requirement revisions end wi
   assert.equal(done.execution, "paused");
 });
 
+test("mission discussion prompt bounds long Chinese history while preserving current question and blocked reason", () => {
+  const longQuestion = "问".repeat(3500);
+  const longReply = "答".repeat(4500);
+  const recentQa = Array.from({ length: 3 }, (_, index) => ({
+    id: "q-" + index,
+    text: longQuestion,
+    timestamp: 1000 + index,
+    stage: "design",
+    blockedReason: "需要人工确认方案",
+    roleId: "se",
+    replies: [{ id: "a-" + index, character: "SE", text: longReply, timestamp: 2000 + index }],
+  }));
+  const currentText = "最后的短追问";
+  recentQa.push({
+    id: "q-current", text: currentText, timestamp: 9000, stage: "design",
+    blockedReason: "需要人工确认方案", roleId: "se", replies: [],
+  });
+  const context = {
+    id: "mission-long", number: 1, title: "长历史讨论",
+    requirement: "需求".repeat(1000), criteria: "标准".repeat(1000),
+    requirementRevision: 1, sessionId: "session-long", status: "阻塞",
+    stage: "design", execution: "blocked", blockedReason: "需要人工确认方案",
+    error: "需要人工确认方案", roleId: "se", roleName: "SE",
+    message: {
+      id: "q-current", text: currentText, timestamp: 9000, stage: "design",
+      blockedReason: "需要人工确认方案", revision: 1, roleId: "se", roleName: "SE",
+    },
+    recentQa,
+  };
+  const prompt = missionDiscussionPrompt(context);
+  assert.ok(Buffer.byteLength(prompt, "utf8") <= 80_000);
+  assert.match(prompt, /最后的短追问/);
+  assert.match(prompt, /需要人工确认方案/);
+  assert.ok(!prompt.includes(longReply));
+  assert.equal(prompt.split(longQuestion.slice(0, 2000)).length - 1, 3);
+  const jsonStart = prompt.lastIndexOf("\n\n{\n");
+  assert.ok(jsonStart >= 0);
+  const parsed = JSON.parse(prompt.slice(jsonStart + 2));
+  assert.equal(parsed.message.text, currentText);
+  assert.equal(parsed.message.blockedReason, "需要人工确认方案");
+  assert.ok(parsed.recentQa.some((entry) => entry.id === "q-current"));
+
+  const currentLong = "追".repeat(3900);
+  const longCurrentContext = {
+    ...context,
+    message: { ...context.message, id: "q-current-long", text: currentLong },
+    recentQa: [...recentQa.slice(0, -1), {
+      id: "q-current-long", text: currentLong, timestamp: 9000, stage: "design",
+      blockedReason: "需要人工确认方案", roleId: "se", replies: [],
+    }],
+  };
+  const longCurrentPrompt = missionDiscussionPrompt(longCurrentContext);
+  assert.ok(Buffer.byteLength(longCurrentPrompt, "utf8") <= 80_000);
+  assert.ok(longCurrentPrompt.includes(currentLong));
+  assert.ok(longCurrentPrompt.includes("需要人工确认方案"));
+});
+
+test("mission discussion prompt keeps recent short Q&A when blocked reason is very long", () => {
+  const blockedReason = "阻".repeat(12000);
+  const recentQa = [
+    {
+      id: "q-prev", text: "上一轮短问题", timestamp: 1000, stage: "design",
+      blockedReason, roleId: "se",
+      replies: [{ id: "a-prev", character: "SE", text: "上一轮短答复", timestamp: 1100 }],
+    },
+    {
+      id: "q-current", text: "短追问", timestamp: 2000, stage: "design",
+      blockedReason, roleId: "se", replies: [],
+    },
+  ];
+  const prompt = missionDiscussionPrompt({
+    id: "mission-blocked-reason", number: 1, title: "长阻塞原因讨论",
+    requirement: "需求", criteria: "标准", requirementRevision: 1,
+    sessionId: "session-blocked-reason", status: "阻塞", stage: "design",
+    execution: "blocked", blockedReason, error: blockedReason,
+    roleId: "se", roleName: "SE",
+    message: {
+      id: "q-current", text: "短追问", timestamp: 2000, stage: "design",
+      blockedReason, revision: 1, roleId: "se", roleName: "SE",
+    },
+    recentQa,
+  });
+  assert.ok(Buffer.byteLength(prompt, "utf8") <= 80_000);
+  assert.ok(prompt.includes("短追问"));
+  assert.ok(prompt.includes(blockedReason));
+  assert.ok(prompt.includes("上一轮短问题"));
+  assert.ok(prompt.includes("上一轮短答复"));
+  const parsed = JSON.parse(prompt.slice(prompt.lastIndexOf("\n\n{\n") + 2));
+  assert.equal(parsed.recentQa.length, 2);
+  assert.ok(parsed.recentQa.every((entry) => !Object.prototype.hasOwnProperty.call(entry, "blockedReason")));
+});
+
+test("mission discussion prompt dedupes long blocked reason and preserves boundary Q&A", () => {
+  const blockedReason8000 = "阻".repeat(8000);
+  const longCurrent = "追".repeat(2000);
+  const baseContext = {
+    id: "mission-dedupe", number: 1, title: "阻塞原因去重",
+    requirement: "需求", criteria: "标准", requirementRevision: 1,
+    sessionId: "session-dedupe", status: "阻塞", stage: "design",
+    execution: "blocked", roleId: "se", roleName: "SE",
+  };
+  const prompt8000 = missionDiscussionPrompt({
+    ...baseContext,
+    blockedReason: blockedReason8000,
+    error: blockedReason8000,
+    message: {
+      id: "q-current", text: longCurrent, timestamp: 3000, stage: "design",
+      blockedReason: blockedReason8000, revision: 1, roleId: "se", roleName: "SE",
+    },
+    recentQa: [
+      {
+        id: "q-prev", text: "上一轮短问题", timestamp: 1000, stage: "design",
+        blockedReason: blockedReason8000, roleId: "se",
+        replies: [{ id: "a-prev", character: "SE", text: "上一轮短答复", timestamp: 1100 }],
+      },
+      {
+        id: "q-current", text: longCurrent, timestamp: 3000, stage: "design",
+        blockedReason: blockedReason8000, roleId: "se", replies: [],
+      },
+    ],
+  });
+  assert.ok(Buffer.byteLength(prompt8000, "utf8") <= 80_000);
+  assert.equal(prompt8000.split(blockedReason8000).length - 1, 1);
+  assert.ok(prompt8000.includes("上一轮短问题"));
+  assert.ok(prompt8000.includes("上一轮短答复"));
+  assert.ok(prompt8000.includes(longCurrent));
+  const parsed8000 = JSON.parse(prompt8000.slice(prompt8000.lastIndexOf("\n\n{\n") + 2));
+  assert.equal(parsed8000.message.blockedReason, blockedReason8000);
+  assert.equal(parsed8000.recentQa.length, 2);
+  assert.equal(parsed8000.recentQa.at(-1).text, longCurrent);
+
+  const blockedReason8500 = "阻".repeat(8500);
+  const previousQuestion = "旧问" + "问".repeat(1898);
+  const previousReply = "旧答" + "答".repeat(1898);
+  const prompt8500 = missionDiscussionPrompt({
+    ...baseContext,
+    blockedReason: blockedReason8500,
+    error: blockedReason8500,
+    message: {
+      id: "q-short", text: "短追问", timestamp: 4000, stage: "design",
+      blockedReason: blockedReason8500, revision: 1, roleId: "se", roleName: "SE",
+    },
+    recentQa: [
+      {
+        id: "q-old", text: previousQuestion, timestamp: 2000, stage: "design",
+        blockedReason: blockedReason8500, roleId: "se",
+        replies: [{ id: "a-old", character: "SE", text: previousReply, timestamp: 2100 }],
+      },
+      {
+        id: "q-short", text: "短追问", timestamp: 4000, stage: "design",
+        blockedReason: blockedReason8500, roleId: "se", replies: [],
+      },
+    ],
+  });
+  assert.ok(Buffer.byteLength(prompt8500, "utf8") <= 80_000);
+  const parsed8500 = JSON.parse(prompt8500.slice(prompt8500.lastIndexOf("\n\n{\n") + 2));
+  assert.equal(parsed8500.message.blockedReason, blockedReason8500);
+  assert.equal(parsed8500.recentQa.length, 2);
+  assert.equal(parsed8500.recentQa[0].text, previousQuestion);
+  assert.equal(parsed8500.recentQa[0].replies[0].text, previousReply);
+  assert.equal(parsed8500.recentQa[1].text, "短追问");
+});
+
+test("mission stage prompt bounds long retry prompt while keeping recent human messages", () => {
+  const humanMessages = Array.from({ length: 5 }, (_, index) => ({
+    id: "human-" + index,
+    text: `第${index}条人工消息` + "问".repeat(3990),
+    timestamp: 1000 + index,
+    stage: "design",
+  }));
+  const context = {
+    id: "mission-stage-long", number: 1, title: "长讨论后重试",
+    requirement: "需".repeat(5000), criteria: "Target contains delivered",
+    requirementRevision: 1, sessionId: "session-stage-long",
+    status: "阻塞", stage: "design", execution: "blocked",
+    error: "执行阻塞", previousAttempt: "执行阻塞",
+    roleId: "se", directory: "/tmp/work", worktree: "/tmp/work",
+    feature: "feature/test", branch: "delivery",
+    comments: [], humanMessages, recovery: null,
+    allowedActions: ["design", "blocked"],
+  };
+  const prompt = missionPrompt(context);
+  assert.ok(Buffer.byteLength(prompt, "utf8") <= 80_000);
+  assert.ok(prompt.includes("需".repeat(1000)));
+  for (let index = 0; index < 5; index += 1) {
+    assert.ok(prompt.includes(`第${index}条人工消息`));
+  }
+  assert.ok(!prompt.includes("问".repeat(4000)));
+});
+
 test("discussion target resolution uses active stage role, configured roles, and rejects unavailable roles", async (t) => {
   const discussions = [];
   let blockedOnce = false;
@@ -3423,4 +3613,28 @@ test("first dispatch after republish or follow-up rejects repository identity ch
     assert.equal(fs.existsSync(mission.paths.design), false);
     assert.equal(mission.history.length, before.historyLength + 1);
   }
+});
+
+test("codexThreadId distinguishes ordinary sessions, missions without threads and other CLIs", (t) => {
+  const fix = fixture(t, async () => ({}));
+  const id = fix.mission.id;
+  const db = new DatabaseSync(fix.storage);
+  const row = db.prepare("SELECT data FROM mission WHERE id = ?").get(id);
+  const data = JSON.parse(row.data);
+  data.sessionId = "mission-session";
+  data.contexts = {
+    codexRole: { key: "codex:/worktree", id: "codex-thread" },
+    claudeRole: { key: "claude:/worktree", id: "claude-thread" },
+    legacyRole: { id: "legacy-thread" },
+  };
+  db.prepare("UPDATE mission SET session_id = ?, data = ? WHERE id = ?")
+    .run("mission-session", JSON.stringify(data), id);
+  db.close();
+  const workflow = fix.reload();
+  assert.equal(workflow.codexThreadId("ordinary-session", "codexRole"), undefined);
+  assert.equal(workflow.codexThreadId("", "codexRole"), undefined);
+  assert.equal(workflow.codexThreadId("mission-session", "codexRole"), "codex-thread");
+  assert.equal(workflow.codexThreadId("mission-session", "legacyRole"), "legacy-thread");
+  assert.equal(workflow.codexThreadId("mission-session", "claudeRole"), null);
+  assert.equal(workflow.codexThreadId("mission-session", "missingRole"), null);
 });

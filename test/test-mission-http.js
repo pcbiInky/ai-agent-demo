@@ -16,6 +16,10 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   const command = path.join(temp, "mission-cli.js");
   fs.writeFileSync(command, "#!/usr/bin/env node\nrequire(" + JSON.stringify(fixture) + ");\n", { mode: 0o700 });
   process.env.CODEX_CLI_COMMAND = command;
+  const codexHome = path.join(temp, "codex-home");
+  fs.mkdirSync(codexHome, { recursive: true });
+  process.env.CODEX_HOME = codexHome;
+  process.env.CODEX_SQLITE_HOME = codexHome;
   process.env.MISSION_DB_PATH = ":memory:";
   process.env.WORKSPACE_BROWSER_ROOTS = temp;
   process.env.PORT = "0";
@@ -24,7 +28,7 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   const invoke = require("../invoke");
   invoke.initMcpRegistrations = () => {};
   invoke.cleanupMcpRegistrations = () => {};
-  const { serverInstance, closeServer } = require("../server");
+  const { serverInstance, closeServer, __test: serverTest } = require("../server");
   const sessionIds = new Set();
   t.after(() => {
     closeServer();
@@ -354,6 +358,63 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
     }
     assert.fail(message);
   }
+  async function memberRuntimeMetrics(sessionId, roleId) {
+    const { members } = await json("/api/sessions/" + sessionId + "/members");
+    return members.find((member) => member.id === roleId)?.runtimeMetrics || null;
+  }
+  async function sseRoleMetrics(sessionId) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 250);
+    let text = "";
+    try {
+      const response = await fetch(base + "/api/events?sessionId=" + encodeURIComponent(sessionId) + "&afterSeq=0", {
+        headers: { "x-access-token": process.env.ACCESS_TOKEN },
+        signal: controller.signal,
+      });
+      assert.equal(response.status, 200);
+      const reader = response.body.getReader();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        text += Buffer.from(value).toString("utf8");
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+    }
+    const events = [];
+    for (const block of text.split("\n\n")) {
+      const lines = block.split("\n");
+      const event = lines.find((line) => line.startsWith("event: "))?.slice(7);
+      const data = lines.find((line) => line.startsWith("data: "))?.slice(6);
+      if (event === "role-metrics" && data) events.push(JSON.parse(data));
+    }
+    return events;
+  }
+  function appendCodexTokenCount(file, { contextTokens, totalTokens, modelContextWindow = 200000 }) {
+    assert.ok(fs.existsSync(file), "missing Codex rollout " + file);
+    const entry = {
+      timestamp: new Date().toISOString(),
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: {
+          last_token_usage: { total_tokens: contextTokens },
+          total_token_usage: { total_tokens: totalTokens },
+          model_context_window: modelContextWindow,
+        },
+      },
+    };
+    fs.appendFileSync(file, JSON.stringify(entry) + "\n");
+  }
+  async function waitForCodexMetrics(sessionId, expectedContextTokens, message) {
+    return waitUntil(async () => {
+      const metrics = await memberRuntimeMetrics(sessionId, codex.id);
+      return metrics?.contextTokens === expectedContextTokens ? metrics : null;
+    }, message);
+  }
   for (const value of ["true", 1, null]) {
     const invalidPublish = await request("/api/missions", "POST", {
       title: "Invalid policy", requirement: "Change", criteria: "Done",
@@ -391,6 +452,52 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   assert.equal(design.reviews.at(-1).markdown, "# Fixture plan");
   assert.deepEqual(published.dependencyIds, []);
   assert.deepEqual(published.dependencies, []);
+  const designSessionId = design.sessionId;
+  const designMetrics = await waitForCodexMetrics(designSessionId, 1200, "design Codex ctx not reported");
+  assert.equal(designMetrics.modelContextWindow, 200000);
+  assert.equal(designMetrics.totalTokens, 3000);
+  const designSse = (await sseRoleMetrics(designSessionId)).filter((event) => event.roleId === codex.id);
+  assert.ok(designSse.length > 0, "design role-metrics SSE missing");
+  assert.equal(designSse.at(-1).metrics.contextTokens, 1200);
+  assert.equal(designSse.at(-1).metrics.modelContextWindow, 200000);
+  const sessionsDirectory = path.join(codexHome, "sessions");
+  const designRollout = fs.readdirSync(sessionsDirectory, { recursive: true })
+    .map((name) => path.join(sessionsDirectory, name))
+    .find((file) => file.endsWith(".jsonl")
+      && fs.readFileSync(file, "utf8").includes('"total_tokens":1200'));
+  assert.ok(designRollout, "design rollout missing");
+  appendCodexTokenCount(designRollout, { contextTokens: 7800, totalTokens: 15000 });
+  const refreshResult = await json("/api/sessions/" + designSessionId + "/runtime-metrics/refresh", "POST", {});
+  const refreshedCodex = refreshResult.refreshed.find((item) => item.roleId === codex.id);
+  assert.equal(refreshedCodex.metrics.contextTokens, 7800);
+  assert.equal(refreshedCodex.metrics.totalTokens, 15000);
+  assert.equal(refreshedCodex.metrics.modelContextWindow, 200000);
+  assert.deepEqual(refreshedCodex.metrics.usageWindows.map((window) => window.key), ["5h", "week"]);
+  assert.equal(refreshedCodex.metrics.usageWindows[0].usedPercent, 75);
+  assert.equal(refreshedCodex.metrics.usageWindows[1].usedPercent, 50);
+  const refreshedMetrics = await waitForCodexMetrics(designSessionId, 7800, "refresh did not reread Mission thread");
+  assert.equal(refreshedMetrics.totalTokens, 15000);
+  const refreshedSse = (await sseRoleMetrics(designSessionId)).filter((event) => event.roleId === codex.id);
+  assert.equal(refreshedSse.at(-1).metrics.contextTokens, 7800);
+  assert.equal(refreshedSse.at(-1).metrics.modelContextWindow, 200000);
+  const appServerStarted = path.join(temp, "app-server-started");
+  process.env.MISSION_CLI_APP_SERVER_STARTED_FILE = appServerStarted;
+  process.env.MISSION_CLI_APP_SERVER_DELAY_MS = "300";
+  const pendingRefresh = json("/api/sessions/" + designSessionId + "/runtime-metrics/refresh", "POST", {});
+  await waitUntil(() => fs.existsSync(appServerStarted), "delayed refresh app-server did not start");
+  serverTest.updateRoleRuntimeMetrics(designSessionId, codex.id, {
+    contextTokens: 4321, totalTokens: 6000, modelContextWindow: 200000,
+  });
+  const racedRefresh = await pendingRefresh;
+  delete process.env.MISSION_CLI_APP_SERVER_STARTED_FILE;
+  delete process.env.MISSION_CLI_APP_SERVER_DELAY_MS;
+  const racedCodex = racedRefresh.refreshed.find((item) => item.roleId === codex.id);
+  assert.equal(racedCodex.metrics.contextTokens, 4321);
+  assert.equal(racedCodex.metrics.totalTokens, 6000);
+  assert.equal(racedCodex.metrics.modelContextWindow, 200000);
+  assert.equal(racedCodex.metrics.usageWindows.length, 2);
+  const racedMetrics = await waitForCodexMetrics(designSessionId, 4321, "stale refresh overwrote new thread metrics");
+  assert.equal(racedMetrics.totalTokens, 6000);
   const gate = await json("/api/missions", "POST", {
     title: "Gate demo", requirement: "Blocked by HTTP demo", criteria: "Waits",
     directory: repo, branch: "target", dependencyIds: [published.id],
@@ -518,6 +625,12 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   assert.match(document.querySelector("#mission-body").textContent, /Fixture plan/);
   pass.click();
   const final = await wait((mission) => mission.status === "完成待铲屎官验收");
+  const nextStageMetrics = await waitForCodexMetrics(designSessionId, 3400, "next Mission stage ctx not updated");
+  assert.equal(nextStageMetrics.modelContextWindow, 200000);
+  assert.equal(nextStageMetrics.totalTokens, 9000);
+  const nextStageSse = (await sseRoleMetrics(designSessionId)).filter((event) => event.roleId === codex.id);
+  assert.equal(nextStageSse.at(-1).metrics.contextTokens, 3400);
+  assert.equal(nextStageSse.at(-1).metrics.modelContextWindow, 200000);
   const review = route + "/reviews/" + final.reviews.at(-1).id;
   assert.match(await (await request(review + "/diff")).text(), /delivered/);
   assert.deepEqual(await json(review + "/snapshot"), ["tracked.txt"]);
@@ -1022,4 +1135,90 @@ test("production HTTP and stdio MCP route an entire Mission through the configur
   assert.equal(reviewMission.execution, "review");
   assert.equal(reviewMission.status, "待方案评审");
   assert.equal(reviewMission.stage, "design");
+
+  const stateBeforeLongDiscussion = await missionState();
+  process.env.MISSION_FIXTURE_DISCUSSION_REPLY_CHARS = "4500";
+  try {
+    const longQuestions = [
+      "问".repeat(3500) + "第一轮",
+      "问".repeat(3500) + "第二轮",
+      "问".repeat(3500) + "第三轮",
+    ];
+    for (const [index, text] of longQuestions.entries()) {
+      const question = await json("/api/chat", "POST", {
+        sessionId: discussionSession, text, requestId: "discuss-long-" + index,
+      });
+      const response = await waitDiscussionReply(question.messageId, /^答/);
+      assert.equal(response.reply.character, codex.name);
+      assert.equal(response.reply.text.length, 4500);
+    }
+    const shortFollowUp = await json("/api/chat", "POST", {
+      sessionId: discussionSession, text: "最后的短追问", requestId: "discuss-long-followup",
+    });
+    const finalReply = await waitDiscussionReply(shortFollowUp.messageId, /^答/);
+    assert.equal(finalReply.reply.character, codex.name);
+    assert.equal(finalReply.reply.text.length, 4500);
+    assert.deepEqual(await missionState(), stateBeforeLongDiscussion);
+  } finally {
+    delete process.env.MISSION_FIXTURE_DISCUSSION_REPLY_CHARS;
+  }
+
+  // 长讨论后在阻塞状态下从 Mission Table 重试：阶段提示须受控且能正常启动 Codex。
+  git(repo, ["branch", "retry-discuss-target", "main"]);
+  const longRetryMission = await json("/api/missions", "POST", {
+    title: "Long discussion retry demo",
+    requirement: "需".repeat(5000),
+    criteria: "Target contains delivered",
+    directory: repo,
+    branch: "retry-discuss-target",
+  });
+  const longRetryRoute = "/api/missions/" + longRetryMission.id;
+  const longRetryBlocked = await waitUntil(async () => {
+    const mission = await json(longRetryRoute);
+    if (mission.sessionId) sessionIds.add(mission.sessionId);
+    return mission.execution === "blocked" ? mission : null;
+  }, "long retry mission did not block", 12000);
+  const longRetrySession = longRetryBlocked.sessionId;
+  await delay(250);
+  const longRetryState = async () => {
+    const mission = await json(longRetryRoute);
+    return {
+      execution: mission.execution, status: mission.status, stage: mission.stage,
+      error: mission.error, attempts: mission.attempts, nextAt: mission.nextAt, updatedAt: mission.updatedAt,
+    };
+  };
+  const longRetryBefore = await longRetryState();
+  const longRetryHistory = () => json("/api/history?sessionId=" + encodeURIComponent(longRetrySession));
+  async function waitLongRetryReply(messageId, pattern) {
+    return waitUntil(async () => {
+      const history = await longRetryHistory();
+      return history.messages.find((message) =>
+        message.role === "assistant" && message.replyTo === messageId && pattern.test(message.text || "")) || null;
+    }, "long retry reply missing for " + messageId, 18000);
+  }
+  process.env.MISSION_FIXTURE_DISCUSSION_REPLY_CHARS = "4500";
+  try {
+    for (let index = 0; index < 5; index += 1) {
+      const question = await json("/api/chat", "POST", {
+        sessionId: longRetrySession,
+        text: `长问题${index}` + "问".repeat(3996),
+        requestId: "retry-discuss-long-" + index,
+      });
+      const reply = await waitLongRetryReply(question.messageId, /^答/);
+      assert.equal(reply.text.length, 4500);
+    }
+  } finally {
+    delete process.env.MISSION_FIXTURE_DISCUSSION_REPLY_CHARS;
+  }
+  assert.deepEqual(await longRetryState(), longRetryBefore);
+  const longRetryQueued = await json(longRetryRoute + "/retry", "POST", {});
+  assert.equal(longRetryQueued.execution, "queued");
+  const longRetryAdvanced = await waitUntil(async () => {
+    const mission = await json(longRetryRoute);
+    if (mission.execution === "blocked" && mission.attempts > 0) assert.fail(JSON.stringify(mission));
+    return mission.status === "待方案评审" ? mission : null;
+  }, "long retry mission did not advance after Mission Table retry", 20000);
+  assert.equal(longRetryAdvanced.stage, "design");
+  assert.equal(longRetryAdvanced.reviews.length, 1);
+  assert.ok(longRetryAdvanced.reviews[0].markdown.includes("长问题4"));
 });
