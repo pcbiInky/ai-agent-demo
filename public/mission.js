@@ -875,6 +875,9 @@
       hint(mission.repo.directory + " @ " + mission.repo.branch),
       hint("免评审：" + (mission.skipHumanReview ? "已开启" : "已关闭")),
     );
+    if (mission.execution === "blocked" && mission.sessionId) {
+      body.append(hint("阻塞时可在会话中发送处理意见，发送消息将重试当前阶段"));
+    }
     if (reviewId) {
       const review = mission.reviews.find((item) => item.id === reviewId);
       if (!review) throw new Error("评审记录已不可用");

@@ -5,6 +5,15 @@ const state = {
   profiles: {},        // (deprecated, kept for backwards compat during transition)
   sessionMembers: [],  // 当前会话的成员角色列表 [{ id, name, cli, ... }]
   sessionMeta: { title: "新对话", displayTitle: "新对话", titleCustomized: false, workingDirectory: "" },
+  sessionMetaReady: false,
+  sessionMetaSessionId: null,
+  sessionMetaLoadFailed: false,
+  sessionMembersReady: false,
+  sessionMembersSessionId: null,
+  sessionMembersLoadFailed: false,
+  inputDrafts: {},
+  sessionMetaCache: {},
+  pendingNormalDraftCarry: null,
   sessionReadCounts: null,
   sessionSummaries: {},
   eventSource: null,
@@ -19,6 +28,12 @@ const state = {
   isLoadingHistory: false,
   isComposing: false,
   lastSpeaker: null,
+  // 用户消息 messageId -> DOM 元素（Mission 回执/SSE 按同一消息 ID 去重）
+  userMessageElements: {},
+  // 正在发送的 Mission 人工消息 { requestId, sessionId, text, element, messageId }
+  pendingHumanMessages: [],
+  // sessionId -> { requestId, text }：发送失败后保留文本并复用同一条请求 ID
+  retryHumanMessages: {},
   // Thread 相关
   threads: {},
   activeThreadId: null,
@@ -43,6 +58,7 @@ const PROFILE_STORAGE_KEY = "characterProfilesV2";
 const SESSION_READ_COUNTS_KEY = "sessionReadCountsV1";
 const SESSION_LIST_REFRESH_MS = 3000;
 const BOTTOM_THRESHOLD_PX = 40;
+let sessionSwitchToken = 0;
 
 // 局域网 HTTP 页面可能不是安全上下文，crypto.randomUUID 不可用；提供等价 UUID 兜底
 function generateId() {
@@ -160,13 +176,34 @@ async function loadCharacters() {
 }
 
 async function loadSessionMembers() {
+  const targetSessionId = state.sessionId;
+  const loadToken = sessionSwitchToken;
+  const wasReady = isSessionMembersReady(targetSessionId);
+  let members = null;
   try {
-    const res = await fetch(`/api/sessions/${state.sessionId}/members`);
+    const res = await fetch(`/api/sessions/${targetSessionId}/members`);
+    if (res && res.ok === false) throw new Error("加载会话成员失败");
     const data = await res.json();
-    state.sessionMembers = data.members || [];
+    members = Array.isArray(data.members) ? data.members : [];
   } catch {
-    state.sessionMembers = [];
+    members = null;
   }
+  if (state.sessionId !== targetSessionId || loadToken !== sessionSwitchToken) return false;
+  if (!members) {
+    if (wasReady) return false;
+    state.sessionMembers = [];
+    state.sessionMembersReady = false;
+    state.sessionMembersSessionId = null;
+    state.sessionMembersLoadFailed = true;
+    renderSessionMeta();
+    return false;
+  }
+  state.sessionMembers = members;
+  state.sessionMembersReady = true;
+  state.sessionMembersSessionId = targetSessionId;
+  state.sessionMembersLoadFailed = false;
+  renderSessionMeta();
+  return true;
 }
 
 let runtimeRefreshTimer = null;
@@ -201,15 +238,59 @@ function scheduleSessionRoleCardRefresh(delay = 120) {
   }, delay);
 }
 
+function isSessionMetaReady(sessionId = state.sessionId) {
+  return Boolean(sessionId) && state.sessionMetaReady && state.sessionMetaSessionId === sessionId;
+}
+
+function isSessionMembersReady(sessionId = state.sessionId) {
+  return Boolean(sessionId) && state.sessionMembersReady && state.sessionMembersSessionId === sessionId;
+}
+
+function isSessionReady(sessionId = state.sessionId) {
+  return isSessionMetaReady(sessionId) && isSessionMembersReady(sessionId);
+}
+
+function isSessionLoadFailed(sessionId = state.sessionId) {
+  if (!sessionId || state.sessionId !== sessionId || isSessionReady(sessionId)) return false;
+  return (state.sessionMetaLoadFailed && !isSessionMetaReady(sessionId))
+    || (state.sessionMembersLoadFailed && !isSessionMembersReady(sessionId));
+}
+
 async function loadSessionMeta() {
+  const targetSessionId = state.sessionId;
+  const loadToken = sessionSwitchToken;
+  const wasReady = isSessionMetaReady(targetSessionId);
+  let session = null;
   try {
-    const res = await fetch(`/api/sessions/${state.sessionId}`);
+    const res = await fetch(`/api/sessions/${targetSessionId}`);
+    if (res && res.ok === false) throw new Error("加载会话元数据失败");
     const data = await res.json();
-    state.sessionMeta = data.session || { title: "新对话", displayTitle: "新对话", titleCustomized: false, workingDirectory: "" };
+    if (!data || !data.session || typeof data.session !== "object") throw new Error("会话元数据无效");
+    session = data.session;
   } catch {
-    state.sessionMeta = { title: "新对话", displayTitle: "新对话", titleCustomized: false, workingDirectory: "" };
+    session = null;
   }
+  // 异步响应可能晚于会话切换：只更新发起请求时对应的会话及切换代次，避免旧会话元数据覆盖当前会话。
+  if (state.sessionId !== targetSessionId || loadToken !== sessionSwitchToken) return false;
+  if (!session) {
+    if (wasReady) return false;
+    state.sessionMetaReady = false;
+    state.sessionMetaSessionId = null;
+    state.sessionMetaLoadFailed = true;
+    renderSessionMeta();
+    return false;
+  }
+  state.sessionMeta = session;
+  state.sessionMetaSessionId = targetSessionId;
+  state.sessionMetaReady = true;
+  state.sessionMetaLoadFailed = false;
+  state.sessionMetaCache[targetSessionId] = session;
   renderSessionMeta();
+  return true;
+}
+
+function isMissionSession() {
+  return isSessionReady() && Boolean(state.sessionMeta?.missionManaged);
 }
 
 function renderSessionMeta() {
@@ -223,10 +304,19 @@ function renderSessionMeta() {
     $chatSubtitle.title = state.sessionMeta?.workingDirectory || "";
   }
   if ($input && $sendBtn) {
-    const managed = Boolean(state.sessionMeta?.missionManaged);
-    $input.disabled = managed;
-    $sendBtn.disabled = managed;
-    $input.placeholder = managed ? "在 Mission Table 调度此会话" : "输入消息... (@ 召唤角色)";
+    const ready = isSessionReady();
+    const loadFailed = !ready && isSessionLoadFailed();
+    const mission = ready && Boolean(state.sessionMeta?.missionManaged);
+    $input.disabled = !ready && !loadFailed;
+    $sendBtn.disabled = !ready && !loadFailed;
+    $input.placeholder = ready
+      ? mission
+        ? "输入消息给 Mission 角色（阻塞时发送消息可重试当前阶段）"
+        : "输入消息... (@ 召唤角色)"
+      : loadFailed
+        ? "会话加载失败，发送将重试加载"
+        : "正在切换会话...";
+    if (ready && mission) $mentionHints?.classList.add("hidden");
   }
 }
 
@@ -688,12 +778,14 @@ async function handleSSEResync(es) {
   if (resyncingSources.has(es)) return;
   if (state.eventSource !== es) return;
   const targetSession = state.sessionId;
+  const resyncToken = sessionSwitchToken;
   resyncingSources.add(es);
   try {
     closeEventSource();
     await loadHistory(targetSession);
-    // 重载期间若已切换会话或另有重连，不再重复建连
-    if (state.sessionId === targetSession && state.eventSource === null) {
+    // 重载期间若已切换会话、切换代次变化或另有重连，不再重复建连
+    if (state.sessionId === targetSession && resyncToken === sessionSwitchToken
+        && state.eventSource === null) {
       connectSSE();
     }
   } finally {
@@ -704,6 +796,7 @@ async function handleSSEResync(es) {
 function connectSSE() {
   closeEventSource();
 
+  const sseSessionId = state.sessionId;
   const es = new EventSource(`/api/events?sessionId=${state.sessionId}&afterSeq=${state.lastEventSeq}`);
   state.eventSource = es;
 
@@ -719,8 +812,9 @@ function connectSSE() {
   });
 
   es.addEventListener("mission-message", (e) => {
+    if (state.sessionId !== sseSessionId) return;
     const message = JSON.parse(e.data);
-    appendUserMessage(message.text, message.timestamp);
+    handleMissionMessage(message);
   });
 
   es.addEventListener("thinking", (e) => {
@@ -877,9 +971,238 @@ function hasMention(text) {
   return false;
 }
 
+function isCurrentUserMessageElement(element) {
+  return Boolean(element && $messages && $messages.contains(element));
+}
+
+function findCurrentUserMessageElement(messageId) {
+  if (!messageId) return null;
+  const mapped = state.userMessageElements[messageId];
+  if (isCurrentUserMessageElement(mapped)) return mapped;
+  if (mapped) delete state.userMessageElements[messageId];
+  if (!$messages) return null;
+  for (const node of $messages.querySelectorAll(".message.user[data-msg-id]")) {
+    if (node.dataset.msgId === messageId) {
+      state.userMessageElements[messageId] = node;
+      return node;
+    }
+  }
+  return null;
+}
+
+function findPendingHumanMessage(requestId) {
+  if (!requestId) return null;
+  return state.pendingHumanMessages.find((entry) =>
+    entry.sessionId === state.sessionId && !entry.messageId && entry.requestId === requestId) || null;
+}
+
+function applyUserMessageMeta(element, { timestamp, messageId } = {}) {
+  if (!isCurrentUserMessageElement(element)) return;
+  if (messageId) {
+    element.dataset.msgId = messageId;
+    state.userMessageElements[messageId] = element;
+  }
+  if (timestamp != null) {
+    element.dataset.timestamp = timestamp;
+    const timeEl = element.querySelector(".msg-time");
+    if (timeEl) timeEl.textContent = formatTimeShort(timestamp);
+  }
+}
+
+function confirmHumanMessageNode(pending, { messageId, text, timestamp }) {
+  let element = findCurrentUserMessageElement(messageId);
+  if (!element && isCurrentUserMessageElement(pending?.element)) {
+    element = pending.element;
+  }
+  if (!element) {
+    const fallbackText = typeof text === "string" ? text : (pending?.text || "");
+    element = appendUserMessage(fallbackText, timestamp, messageId || null);
+  }
+  if (pending) {
+    if (pending.element && pending.element !== element && isCurrentUserMessageElement(pending.element)) {
+      pending.element.remove();
+    }
+    pending.element = element;
+    if (messageId) pending.messageId = messageId;
+  }
+  if (messageId) applyUserMessageMeta(element, { timestamp, messageId });
+  else if (timestamp != null) applyUserMessageMeta(element, { timestamp });
+  return element;
+}
+
+function handleMissionMessage(message) {
+  if (!message || typeof message !== "object") return;
+  const existing = findCurrentUserMessageElement(message.id);
+  const pending = message.source === "human" ? findPendingHumanMessage(message.requestId) : null;
+  if (existing) {
+    if (pending) {
+      confirmHumanMessageNode(pending, { messageId: message.id, text: message.text, timestamp: message.timestamp });
+    } else {
+      applyUserMessageMeta(existing, { timestamp: message.timestamp });
+    }
+    return;
+  }
+  if (pending) {
+    confirmHumanMessageNode(pending, { messageId: message.id || null, text: message.text, timestamp: message.timestamp });
+    return;
+  }
+  appendUserMessage(message.text, message.timestamp, message.id || null);
+}
+
+function retryHumanEntries(sessionId) {
+  const existing = state.retryHumanMessages[sessionId];
+  if (Array.isArray(existing)) return existing;
+  if (existing && typeof existing === "object") {
+    const list = [{ requestId: existing.requestId, text: existing.text }];
+    state.retryHumanMessages[sessionId] = list;
+    return list;
+  }
+  return null;
+}
+
+function takeRetryHumanMessage(sessionId, text) {
+  const entries = retryHumanEntries(sessionId);
+  if (!entries) return null;
+  const index = entries.findIndex((entry) => entry.text === text);
+  if (index < 0) return null;
+  const [entry] = entries.splice(index, 1);
+  if (!entries.length) delete state.retryHumanMessages[sessionId];
+  return entry;
+}
+
+function rememberRetryHumanMessage(sessionId, requestId, text) {
+  const entries = retryHumanEntries(sessionId) || [];
+  if (!entries.some((entry) => entry.requestId === requestId)) entries.push({ requestId, text });
+  state.retryHumanMessages[sessionId] = entries;
+}
+
+function clearRetryHumanMessage(sessionId, requestId) {
+  const entries = retryHumanEntries(sessionId);
+  if (!entries) return;
+  const remaining = requestId ? entries.filter((entry) => entry.requestId !== requestId) : [];
+  if (remaining.length) state.retryHumanMessages[sessionId] = remaining;
+  else delete state.retryHumanMessages[sessionId];
+}
+
+function handleMissionSendSuccess(pending, data) {
+  state.pendingHumanMessages = state.pendingHumanMessages.filter((entry) => entry !== pending);
+  const current = state.sessionId === pending.sessionId;
+  if (current) {
+    const messageId = data?.messageId;
+    if (messageId) {
+      confirmHumanMessageNode(pending, { messageId, text: pending.text, timestamp: data.timestamp });
+    } else if (isCurrentUserMessageElement(pending.element)) {
+      applyUserMessageMeta(pending.element, { timestamp: data?.timestamp });
+    } else {
+      appendUserMessage(pending.text, data?.timestamp);
+    }
+  }
+  clearRetryHumanMessage(pending.sessionId, pending.requestId);
+  if (!current) return;
+  if (data?.resumed === true) appendSystemNotice("当前阶段已重新排队");
+  Promise.all([loadSessionMeta(), loadSessionList()]).catch(() => {});
+}
+
+function handleMissionSendFailure(pending, errorMessage) {
+  state.pendingHumanMessages = state.pendingHumanMessages.filter((entry) => entry !== pending);
+  if (pending.messageId) return;
+  rememberRetryHumanMessage(pending.sessionId, pending.requestId, pending.text);
+  if (state.sessionId !== pending.sessionId) return;
+  if (isCurrentUserMessageElement(pending.element)) pending.element.remove();
+  if (!$input.value.trim()) {
+    $input.value = pending.text;
+    autoResize($input);
+  }
+  appendErrorMessage("系统", errorMessage);
+}
+
+async function sendMissionMessage(text) {
+  const requestSessionId = state.sessionId;
+  const retry = takeRetryHumanMessage(requestSessionId, text);
+  const requestId = retry ? retry.requestId : generateId();
+
+  $input.value = "";
+  autoResize($input);
+  $mentionHints.classList.add("hidden");
+
+  const userMsgEl = appendUserMessage(text);
+  const pending = { requestId, sessionId: requestSessionId, text, element: userMsgEl, messageId: null };
+  state.pendingHumanMessages.push(pending);
+
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, sessionId: requestSessionId, requestId }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      handleMissionSendFailure(pending, err.error || "发送失败");
+      return;
+    }
+    const data = await res.json();
+    handleMissionSendSuccess(pending, data);
+    if (state.sessionId !== requestSessionId) loadSessionList();
+  } catch {
+    handleMissionSendFailure(pending, "网络错误，无法发送消息");
+  }
+}
+
+function applyPendingNormalDraftCarry(sessionId) {
+  const pending = state.pendingNormalDraftCarry;
+  if (!pending || pending.sessionId !== sessionId || !isSessionMetaReady(sessionId)) return;
+  if (!state.sessionMeta?.missionManaged && typeof $input?.value === "string" && $input.value === "") {
+    $input.value = pending.sourceDraft;
+    autoResize($input);
+  }
+  state.pendingNormalDraftCarry = null;
+}
+
+async function activateSessionView(sessionId, isCurrent) {
+  if (!isCurrent()) return false;
+  $messages.innerHTML = `<div id="system-notice" class="system-notice">${buildSystemNoticeHtml()}</div>`;
+  renderStats();
+  renderCharStatuses();
+  scheduleSessionRoleCardRefresh();
+  setupMentionHints();
+  renderStaticCharacterTexts();
+  await loadHistory(sessionId);
+  if (!isCurrent()) return false;
+  await loadSessionList();
+  if (!isCurrent()) return false;
+  await loadSkillTraces();
+  if (!isCurrent()) return false;
+  connectSSE();
+  return true;
+}
+
+async function retrySessionContext(sessionId) {
+  const activationToken = sessionSwitchToken;
+  const isCurrent = () => state.sessionId === sessionId && sessionSwitchToken === activationToken;
+  const metaOk = isSessionMetaReady(sessionId) ? true : await loadSessionMeta();
+  if (!isCurrent()) return false;
+  const membersOk = isSessionMembersReady(sessionId) ? true : await loadSessionMembers();
+  if (!isCurrent()) return false;
+  if (!metaOk || !membersOk) return false;
+  renderSessionMeta();
+  applyPendingNormalDraftCarry(sessionId);
+  return activateSessionView(sessionId, isCurrent);
+}
+
 async function sendMessage() {
+  if (!isSessionReady()) {
+    if (!isSessionLoadFailed()) return;
+    const sessionId = state.sessionId;
+    const loaded = await retrySessionContext(sessionId);
+    if (!loaded || state.sessionId !== sessionId || !isSessionReady(sessionId)) return;
+  }
   let rawText = $input.value.trim();
   if (!rawText) return;
+
+  if (isMissionSession()) {
+    await sendMissionMessage(rawText);
+    return;
+  }
 
   // 没有 @mention 时自动 @上一个说话的对象
   if (!hasMention(rawText) && state.lastSpeaker) {
@@ -928,13 +1251,17 @@ async function sendMessage() {
 }
 
 // ── 消息渲染 ──────────────────────────────────────────────
-function appendUserMessage(text, timestamp) {
+function appendUserMessage(text, timestamp, messageId = null) {
+  if (messageId && state.userMessageElements[messageId]) {
+    return state.userMessageElements[messageId];
+  }
   const shouldAutoScroll = shouldAutoScrollOnAppend();
   const time = formatTimeShort(timestamp || Date.now());
   const div = document.createElement("div");
   div.className = "message user";
   // 确认前只用浏览器时间显示时刻，排序等服务端时间。
   if (timestamp != null) div.dataset.timestamp = timestamp;
+  if (messageId) div.dataset.msgId = messageId;
   div.innerHTML = `
     <div class="avatar user-avatar">铲</div>
     <div class="bubble-wrapper">
@@ -946,6 +1273,7 @@ function appendUserMessage(text, timestamp) {
     </div>
   `;
   $messages.appendChild(div);
+  if (messageId) state.userMessageElements[messageId] = div;
   handlePostAppend({ shouldAutoScroll, force: true });
   state.stats.total++;
   renderStats();
@@ -3336,7 +3664,45 @@ async function loadSessionList() {
 }
 
 async function switchSession(id) {
+  const switchToken = ++sessionSwitchToken;
+  const isCurrentSwitch = () => switchToken === sessionSwitchToken && state.sessionId === id;
+  const previousSessionId = state.sessionId;
+  const previousInput = typeof $input?.value === "string" ? $input.value : "";
+  const previousMeta = state.sessionMetaCache[previousSessionId]
+    || (isSessionMetaReady(previousSessionId) ? state.sessionMeta : null);
+  const previousWasNormal = Boolean(previousMeta && !previousMeta.missionManaged);
+  if (previousSessionId && previousSessionId !== id) {
+    if (previousInput.trim()) state.inputDrafts[previousSessionId] = previousInput;
+    else delete state.inputDrafts[previousSessionId];
+  }
   state.sessionId = id;
+  state.sessionMetaReady = false;
+  state.sessionMetaSessionId = null;
+  state.sessionMetaLoadFailed = false;
+  state.sessionMembersReady = false;
+  state.sessionMembersSessionId = null;
+  state.sessionMembersLoadFailed = false;
+  if (previousSessionId !== id) {
+    let targetHadDraft = false;
+    const targetDraft = state.inputDrafts[id];
+    const targetRetries = retryHumanEntries(id);
+    if (typeof targetDraft === "string" && targetDraft.trim()) {
+      $input.value = targetDraft;
+      autoResize($input);
+      targetHadDraft = true;
+    } else if (targetRetries?.length) {
+      $input.value = targetRetries[targetRetries.length - 1].text;
+      autoResize($input);
+      targetHadDraft = true;
+    } else {
+      $input.value = "";
+      autoResize($input);
+    }
+    state.pendingNormalDraftCarry = !targetHadDraft && previousSessionId && previousWasNormal && previousInput.trim()
+      ? { sessionId: id, sourceDraft: previousInput }
+      : null;
+  }
+  renderSessionMeta();
   const summary = state.sessionSummaries[id];
   if (summary) markSessionRead(id, summary.unreadMessageCount);
   sessionStorage.setItem("sessionId", id);
@@ -3347,25 +3713,31 @@ async function switchSession(id) {
   state.stats = { total: 0, byRole: {} };
   state.threads = {};
   state.messageElements = {};
+  state.userMessageElements = {};
   state.fileChanges = {};
   state.permRequestIndex = {};
   state.replyByThinking = {};
   state.diffDirFallbackHost = {};
   clearFloatPerms();
   closeDiffPanel();
-
-    await loadSessionMeta();
-  await loadSessionMembers();
-  $messages.innerHTML = `<div id="system-notice" class="system-notice">${buildSystemNoticeHtml()}</div>`;
+  $mentionHints?.classList.add("hidden");
+  $messages.innerHTML = `<div id="system-notice" class="system-notice">正在加载会话...</div>`;
   renderStats();
-  renderCharStatuses();
-  scheduleSessionRoleCardRefresh();
-  setupMentionHints();
-  renderStaticCharacterTexts();
-  await loadHistory();
-  await loadSessionList();
-  await loadSkillTraces();
-  connectSSE();
+
+  const metaOk = await loadSessionMeta();
+  if (!isCurrentSwitch()) return;
+  const membersOk = await loadSessionMembers();
+  if (!isCurrentSwitch()) return;
+  applyPendingNormalDraftCarry(id);
+  if (!metaOk || !membersOk) {
+    state.pendingNormalDraftCarry = null;
+    $messages.innerHTML = `<div id="system-notice" class="system-notice">会话加载失败，发送将重试加载</div>`;
+    renderStats();
+    renderCharStatuses();
+    renderSessionMeta();
+    return;
+  }
+  await activateSessionView(id, isCurrentSwitch);
 }
 
 function showNewSessionModal(workingDirectory = "") {
@@ -3447,11 +3819,12 @@ function showNewSessionModal(workingDirectory = "") {
 
 // ── 历史记录加载 ──────────────────────────────────────────
 async function loadHistory(forSessionId = state.sessionId) {
+  const loadToken = sessionSwitchToken;
   try {
     const res = await fetch(`/api/history?sessionId=${forSessionId}`);
     const log = await res.json();
-    // 快照返回时若目标会话已切换，丢弃旧快照，避免覆盖新会话已渲染的 DOM
-    if (state.sessionId !== forSessionId) return;
+    // 快照返回时若目标会话或切换代次已变化，丢弃旧快照，避免覆盖新会话已渲染的 DOM
+    if (state.sessionId !== forSessionId || loadToken !== sessionSwitchToken) return;
     state.lastEventSeq = log.lastSeq || 0;
     // 浮层以服务端内存快照为权威：历史日志中的 pending 不代表仍可审批
     //（服务重启后内存请求已不存在），不能单凭日志重建浮层
@@ -3467,6 +3840,7 @@ async function loadHistory(forSessionId = state.sessionId) {
     state.stats = { total: 0, byRole: {} };
     state.threads = {};
     state.messageElements = {};
+    state.userMessageElements = {};
     state.fileChanges = {};
     state.permRequestIndex = {};
     state.replyByThinking = {};
@@ -3541,7 +3915,7 @@ async function loadHistory(forSessionId = state.sessionId) {
 
     for (const msg of log.messages) {
       if (msg.role === "user") {
-        appendUserMessage(msg.text, msg.timestamp);
+        appendUserMessage(msg.text, msg.timestamp, msg.id || null);
       } else if (msg.role === "assistant") {
         if (isThreadReply(msg.threadId, msg.id, msg.replyTo, msg.depth)) {
           // 召唤链的 thread 深层回复：执行记录同样嵌入该回复，不另起一行
@@ -3689,6 +4063,10 @@ async function loadHistory(forSessionId = state.sessionId) {
 // ── @mention 提示 ─────────────────────────────────────────
 function setupMentionHints() {
   $mentionHints.innerHTML = "";
+  if (isMissionSession()) {
+    $mentionHints.classList.add("hidden");
+    return;
+  }
   // 只显示当前会话成员
   const memberNames = getSessionMemberNames();
   for (const name of memberNames) {
@@ -3717,6 +4095,10 @@ function setupMentionHints() {
 function setupInput() {
   $input.addEventListener("input", () => {
     autoResize($input);
+    if (isMissionSession()) {
+      $mentionHints.classList.add("hidden");
+      return;
+    }
     const cursor = $input.selectionStart;
     const textBefore = $input.value.slice(0, cursor);
     if (textBefore.endsWith("@")) {
