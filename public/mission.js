@@ -291,7 +291,7 @@
     let titleInput = null;
     let requirementInput = null;
     let criteriaInput = null;
-    const dependencyInputs = [];
+    let dependencySelection = null;
     if (!mission) {
       skipReviewInput = element("input", { name: "skipHumanReview", type: "checkbox" });
       titleInput = element("input", { name: "title", required: "", maxlength: "150" });
@@ -306,17 +306,113 @@
         label("验收标准", criteriaInput),
         label("免人工评审", skipReviewInput, "mission-field-inline"),
       );
-      const options = element("div", { class: "mission-dependency-options" });
-      for (const item of model.missions) {
-        const checkbox = element("input", { type: "checkbox", name: "dependencyIds", value: item.id });
-        dependencyInputs.push(checkbox);
-        options.append(element("label", { class: "mission-dependency-option" },
-          checkbox,
-          element("span", {}, item.title + " · " + item.branch + " · " + displayStatus(item))));
+      const candidates = Array.isArray(model.missions) ? [...model.missions] : [];
+      const selectedDependencies = new Set();
+      const dependencyOptions = element("div", { class: "mission-dependency-options" });
+      const dependencySelected = element("span", { class: "mission-dependency-count", "aria-live": "polite" });
+      let dependencyQuery = "";
+      let dependencyPage = 1;
+      let dependencySearch = null;
+      function filteredDependencies() {
+        const query = dependencyQuery.trim();
+        if (!query) return candidates;
+        const lower = query.toLowerCase();
+        const match = /^m?#?0*(\d+)$/i.exec(query);
+        const number = match ? Number(match[1]) : 0;
+        return candidates.filter((item) => {
+          const title = typeof item.title === "string" ? item.title : "";
+          if (title.toLowerCase().includes(lower)) return true;
+          return number > 0 && Number.isInteger(item.number) && item.number === number;
+        });
       }
-      if (!options.childElementCount) options.append(hint("暂无可选 Mission"));
-      form.append(element("div", { class: "mission-field" },
-        element("span", {}, "前置 Mission"), options));
+      function renderDependencySelection() {
+        dependencySelected.textContent = "已选 " + selectedDependencies.size + " 个";
+      }
+      const dependencyPrev = element("button", { type: "button", class: "btn-secondary" }, "上一页");
+      const dependencyNext = element("button", { type: "button", class: "btn-secondary" }, "下一页");
+      const dependencyPageInfo = element("span", { class: "mission-dependency-page" });
+      const dependencyPagination = bar(dependencyPrev, dependencyPageInfo, dependencyNext);
+      dependencyPagination.classList.add("mission-dependency-pagination");
+      dependencyPagination.hidden = true;
+      function renderDependencyOptions() {
+        const matches = filteredDependencies();
+        const pageCount = Math.max(1, Math.ceil(matches.length / 10));
+        dependencyPage = Math.min(Math.max(1, dependencyPage), pageCount);
+        const start = (dependencyPage - 1) * 10;
+        const pageItems = matches.slice(start, start + 10);
+        if (!candidates.length) {
+          dependencyOptions.replaceChildren(hint("暂无可选 Mission"));
+        } else if (!matches.length) {
+          dependencyOptions.replaceChildren(hint("没有匹配的 Mission"));
+        } else {
+          dependencyOptions.replaceChildren(...pageItems.map((item) => {
+            const checkbox = element("input", { type: "checkbox", name: "dependencyIds", value: item.id });
+            checkbox.checked = selectedDependencies.has(item.id);
+            checkbox.addEventListener("change", () => {
+              if (checkbox.checked) selectedDependencies.add(item.id);
+              else selectedDependencies.delete(item.id);
+              renderDependencySelection();
+            });
+            const number = formatMissionNumber(item.number);
+            return element("label", { class: "mission-dependency-option" },
+              checkbox,
+              element("span", { class: "mission-dependency-label" },
+                number ? element("span", { class: "mission-number" }, number) : null,
+                element("span", { class: "mission-dependency-title" },
+                  item.title + " · " + item.branch + " · " + displayStatus(item))));
+          }));
+        }
+        renderDependencySelection();
+        dependencyPrev.disabled = dependencyPage <= 1;
+        dependencyNext.disabled = dependencyPage >= pageCount;
+        dependencyPageInfo.textContent = "第 " + dependencyPage + " / " + pageCount + " 页";
+        if (pageCount <= 1) {
+          dependencyPagination.hidden = true;
+          return;
+        }
+        dependencyPagination.hidden = false;
+      }
+      dependencyPrev.addEventListener("click", () => {
+        if (dependencyPage <= 1) return;
+        dependencyPage -= 1;
+        renderDependencyOptions();
+      });
+      dependencyNext.addEventListener("click", () => {
+        dependencyPage += 1;
+        renderDependencyOptions();
+      });
+      dependencySelection = {
+        ids() {
+          return candidates.filter((item) => selectedDependencies.has(item.id)).map((item) => item.id);
+        },
+        reset() {
+          selectedDependencies.clear();
+          dependencyQuery = "";
+          dependencyPage = 1;
+          if (dependencySearch) dependencySearch.value = "";
+          renderDependencyOptions();
+        },
+      };
+      const dependencyField = element("div", { class: "mission-field mission-dependency-field" },
+        element("span", {}, "前置 Mission"));
+      if (candidates.length > 10) {
+        dependencySearch = element("input", {
+          type: "search", "aria-label": "查询前置 Mission", placeholder: "查询前置 Mission",
+        });
+        dependencySearch.value = dependencyQuery;
+        dependencySearch.addEventListener("input", () => {
+          dependencyQuery = dependencySearch.value;
+          dependencyPage = 1;
+          renderDependencyOptions();
+        });
+        dependencySearch.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") event.preventDefault();
+        });
+        dependencyField.append(dependencySearch);
+      }
+      dependencyField.append(dependencySelected, dependencyOptions, dependencyPagination);
+      renderDependencyOptions();
+      form.append(dependencyField);
     }
     const directory = element("input", { name: "directory", required: "", placeholder: "/path/to/repository" });
     directory.value = mission ? mission.repo.directory : draft?.directory ?? "";
@@ -508,7 +604,7 @@
       criteriaInput.value = record.criteria ?? "";
       directory.value = record.directory ?? "";
       if (skipReviewInput) skipReviewInput.checked = false;
-      for (const input of dependencyInputs) input.checked = false;
+      if (dependencySelection) dependencySelection.reset();
       branchRequest++;
       setBranchPrompt("");
       showBranch(record.branch ?? "");
@@ -642,7 +738,7 @@
         } else {
           const item = await request("/api/missions", "POST", {
             ...fields(),
-            dependencyIds: new FormData(form).getAll("dependencyIds"),
+            dependencyIds: dependencySelection ? dependencySelection.ids() : [],
           });
           if (!isActive()) return;
           await openDetail(item.id);

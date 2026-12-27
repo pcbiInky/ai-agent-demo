@@ -630,3 +630,276 @@ test("Mission Table 显示编号列、三位编号与失效前置引用", async 
   assert.equal(rowFor("Mission m1"), undefined);
   assert.equal(rowFor("Mission m3"), undefined);
 });
+
+function publishDependency(id, number, title, extra = {}) {
+  return mission(id, "running", { status: "运行中", number, title, branch: "main", ...extra });
+}
+
+function createPublishDependencyHarness(missions, options = {}) {
+  const posts = [];
+  const draftSaves = [];
+  const drafts = options.drafts || [];
+  const draftDetails = options.draftDetails || {};
+  const harness = createPublishHarness((target, method, requestOptions) => {
+    const { pathname } = new URL(target, "http://localhost/");
+    if (pathname === "/api/missions" && method === "GET") {
+      return jsonResponse({ missions, counts: {}, toolApprovals: [] });
+    }
+    if (pathname === "/api/roles" && method === "GET") return jsonResponse({ roles: [] });
+    if (pathname === "/api/missions/drafts" && method === "GET") return jsonResponse({ drafts });
+    if (pathname === "/api/missions/drafts" && method === "POST") {
+      const payload = JSON.parse(requestOptions.body);
+      draftSaves.push(payload);
+      return jsonResponse({ ...payload, id: "draft-saved", version: 1, createdAt: 1, updatedAt: 100 });
+    }
+    if (pathname.startsWith("/api/missions/drafts/") && method === "GET") {
+      const id = decodeURIComponent(pathname.slice("/api/missions/drafts/".length));
+      return jsonResponse(draftDetails[id]);
+    }
+    if (pathname === "/api/missions" && method === "POST") {
+      const payload = JSON.parse(requestOptions.body);
+      posts.push(payload);
+      return jsonResponse({ id: "mission-created", title: payload.title });
+    }
+    if (pathname === "/api/missions/mission-created" && method === "GET") {
+      const payload = posts[posts.length - 1] || {};
+      return jsonResponse({
+        id: "mission-created", title: payload.title || "created", requirement: payload.requirement || "",
+        criteria: payload.criteria || "", status: "排队中", execution: "queued", sessionId: "sess-created",
+        repo: { directory: payload.directory || "/tmp/repo", branch: payload.branch || "main" },
+        skipHumanReview: Boolean(payload.skipHumanReview), dependencies: [], dependencyIds: payload.dependencyIds || [],
+        history: [], reviews: [], completions: [], updatedAt: 1,
+      });
+    }
+    return jsonResponse({});
+  });
+  return { harness, posts, draftSaves };
+}
+
+async function openPublishForm(harness) {
+  harness.document.querySelector("#mission-table-open").click();
+  await waitFor(() => [...harness.document.querySelectorAll("#mission-body button")]
+    .some((node) => node.textContent === "发布 Mission"), "Mission Table 未渲染发布按钮");
+  (await harness.button("发布 Mission")).click();
+  await waitFor(() => harness.field("title"), "发布表单未打开");
+}
+
+function dependencyCheckboxes(harness) {
+  return [...harness.document.querySelectorAll("#mission-body .mission-dependency-option input[type=checkbox]")];
+}
+
+function searchDependencies(harness, query) {
+  const input = harness.document.querySelector('#mission-body input[aria-label="查询前置 Mission"]');
+  assert.ok(input, "查询输入框不存在");
+  input.value = query;
+  input.dispatchEvent(new harness.window.Event("input", { bubbles: true }));
+  return input;
+}
+
+function pagerFor(harness) {
+  const prev = [...harness.document.querySelectorAll("#mission-body button")]
+    .find((node) => node.textContent === "上一页");
+  const next = [...harness.document.querySelectorAll("#mission-body button")]
+    .find((node) => node.textContent === "下一页");
+  assert.ok(prev && next, "翻页按钮缺失");
+  const container = prev.parentElement;
+  return {
+    container,
+    prev,
+    next,
+    info: () => container.querySelector(".mission-dependency-page").textContent,
+  };
+}
+
+test("发布表单前置 Mission 在 0 条和 10 条候选时直接展示且显示编号", async (t) => {
+  const empty = createPublishDependencyHarness([]);
+  t.after(() => empty.harness.close());
+  await openPublishForm(empty.harness);
+  assert.equal(empty.harness.document.querySelector("#mission-body .mission-dependency-options").textContent,
+    "暂无可选 Mission");
+  assert.equal(dependencyCheckboxes(empty.harness).length, 0);
+  assert.equal(empty.harness.document.querySelector('#mission-body input[aria-label="查询前置 Mission"]'), null);
+  assert.equal(empty.harness.document.querySelector("#mission-body .mission-dependency-pagination").hidden, true);
+
+  const ten = Array.from({ length: 10 }, (_, index) =>
+    publishDependency("dep-" + (index + 1), index + 1, "Mission title " + (index + 1)));
+  const full = createPublishDependencyHarness(ten);
+  t.after(() => full.harness.close());
+  await openPublishForm(full.harness);
+  const checkboxes = dependencyCheckboxes(full.harness);
+  assert.equal(checkboxes.length, 10);
+  assert.equal(full.harness.document.querySelector('#mission-body input[aria-label="查询前置 Mission"]'), null);
+  assert.equal(full.harness.document.querySelector("#mission-body .mission-dependency-pagination").hidden, true);
+  const firstOption = full.harness.document.querySelector("#mission-body .mission-dependency-option");
+  const numberNode = firstOption.querySelector(".mission-number");
+  const titleNode = firstOption.querySelector(".mission-dependency-title");
+  assert.equal(numberNode.textContent, "M#01");
+  assert.ok(numberNode.compareDocumentPosition(titleNode) & full.harness.window.Node.DOCUMENT_POSITION_FOLLOWING,
+    "编号应显示在标题前");
+  assert.ok(firstOption.textContent.indexOf("M#01") < firstOption.textContent.indexOf("Mission title 1"));
+  assert.ok(firstOption.textContent.includes("main · 运行中"));
+});
+
+test("发布表单前置 Mission 超过 10 条时分页、编号完整且按钮边界正确", async (t) => {
+  const missions = Array.from({ length: 10 }, (_, index) =>
+    publishDependency("dep-" + (index + 1), index + 1, "Mission title " + (index + 1)));
+  missions.push(publishDependency("dep-100", 100, "Mission title hundred"));
+  const { harness } = createPublishDependencyHarness(missions);
+  t.after(() => harness.close());
+  await openPublishForm(harness);
+  const search = harness.document.querySelector('#mission-body input[aria-label="查询前置 Mission"]');
+  assert.ok(search, "超过 10 条时应显示查询输入框");
+  assert.equal(dependencyCheckboxes(harness).length, 10);
+  const pager = pagerFor(harness);
+  assert.equal(pager.container.hidden, false);
+  assert.match(pager.info(), /第\s*1\s*\/\s*2\s*页/);
+  assert.equal(pager.prev.disabled, true);
+  assert.equal(pager.next.disabled, false);
+  assert.equal(pager.prev.getAttribute("type"), "button");
+  assert.equal(pager.next.getAttribute("type"), "button");
+
+  pager.next.click();
+  assert.equal(dependencyCheckboxes(harness).length, 1);
+  const lastOption = harness.document.querySelector("#mission-body .mission-dependency-option");
+  assert.equal(lastOption.querySelector(".mission-number").textContent, "M#100");
+  assert.ok(lastOption.textContent.indexOf("M#100") < lastOption.textContent.indexOf("Mission title hundred"));
+  assert.match(pager.info(), /第\s*2\s*\/\s*2\s*页/);
+  assert.equal(pager.prev.disabled, false);
+  assert.equal(pager.next.disabled, true);
+
+  pager.prev.click();
+  assert.equal(dependencyCheckboxes(harness).length, 10);
+  assert.match(pager.info(), /第\s*1\s*\/\s*2\s*页/);
+});
+
+test("发布表单搜索覆盖全部候选、回到第一页且 Enter 和翻页不触发发布", async (t) => {
+  const titles = ["Alpha One", "Beta Two", "Needle Case", "Delta Four", "Epsilon Five",
+    "Zeta Six", "Eta Seven", "Theta Eight", "Iota Nine", "Kappa Ten"];
+  const missions = titles.map((title, index) =>
+    publishDependency("dep-" + (index + 1), index + 1, title));
+  missions.push(publishDependency("dep-100", 100, "Omega Hundred"));
+  const { harness, posts } = createPublishDependencyHarness(missions);
+  t.after(() => harness.close());
+  await openPublishForm(harness);
+  const pager = pagerFor(harness);
+
+  pager.next.click();
+  assert.equal(dependencyCheckboxes(harness).length, 1);
+
+  const search = searchDependencies(harness, "m#100");
+  assert.equal(dependencyCheckboxes(harness).length, 1);
+  assert.equal(dependencyCheckboxes(harness)[0].value, "dep-100");
+  assert.match(pager.info(), /第\s*1\s*\/\s*1\s*页/);
+  assert.equal(pager.container.hidden, true, "过滤后不足两页隐藏翻页区");
+  assert.equal(search.value, "m#100");
+
+  searchDependencies(harness, "100");
+  assert.equal(dependencyCheckboxes(harness).length, 1);
+  assert.equal(dependencyCheckboxes(harness)[0].value, "dep-100");
+
+  searchDependencies(harness, "01");
+  assert.equal(dependencyCheckboxes(harness).length, 1);
+  assert.equal(dependencyCheckboxes(harness)[0].value, "dep-1");
+  assert.equal(harness.document.querySelector("#mission-body .mission-number").textContent, "M#01");
+
+  searchDependencies(harness, "  needLE  ");
+  assert.equal(dependencyCheckboxes(harness).length, 1);
+  assert.equal(dependencyCheckboxes(harness)[0].value, "dep-3");
+  assert.ok(harness.document.querySelector("#mission-body .mission-dependency-option").textContent.includes("Needle Case"));
+
+  searchDependencies(harness, "not-found-any");
+  assert.equal(dependencyCheckboxes(harness).length, 0);
+  assert.equal(harness.document.querySelector("#mission-body .mission-dependency-options").textContent,
+    "没有匹配的 Mission");
+  assert.equal(search.parentElement.querySelector('input[aria-label="查询前置 Mission"]').value, "not-found-any");
+  assert.equal(harness.document.querySelector("#mission-body .mission-dependency-pagination").hidden, true);
+
+  const enterEvent = new harness.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+  search.dispatchEvent(enterEvent);
+  assert.equal(enterEvent.defaultPrevented, true, "搜索框 Enter 不应触发发布");
+  pager.next.click();
+  assert.equal(posts.length, 0, "搜索与翻页不应触发发布");
+
+  searchDependencies(harness, "");
+  assert.equal(dependencyCheckboxes(harness).length, 10);
+  assert.equal(pager.container.hidden, false);
+  assert.match(pager.info(), /第\s*1\s*\/\s*2\s*页/);
+  assert.equal(posts.length, 0);
+});
+
+test("发布表单跨页勾选在过滤隐藏后提交仍保留已选项并排除取消项", async (t) => {
+  const missions = Array.from({ length: 10 }, (_, index) =>
+    publishDependency("dep-" + (index + 1), index + 1, index === 0 ? "Alpha One" : "Task " + (index + 1)));
+  missions.push(publishDependency("dep-100", 100, "Hidden Candidate"));
+  const { harness, posts, draftSaves } = createPublishDependencyHarness(missions, {
+    drafts: [],
+  });
+  t.after(() => harness.close());
+  await openPublishForm(harness);
+
+  const firstPage = dependencyCheckboxes(harness);
+  firstPage.find((box) => box.value === "dep-1").click();
+  firstPage.find((box) => box.value === "dep-2").click();
+  firstPage.find((box) => box.value === "dep-2").click();
+  assert.equal(harness.document.querySelector("#mission-body .mission-dependency-count").textContent, "已选 1 个");
+
+  pagerFor(harness).next.click();
+  dependencyCheckboxes(harness).find((box) => box.value === "dep-100").click();
+  assert.equal(harness.document.querySelector("#mission-body .mission-dependency-count").textContent, "已选 2 个");
+
+  pagerFor(harness).prev.click();
+  assert.equal(dependencyCheckboxes(harness).find((box) => box.value === "dep-1").checked, true);
+
+  (await harness.button("保存草稿")).click();
+  await waitFor(() => draftSaves.length === 1, "保存草稿未发送");
+  assert.equal(harness.document.querySelector("#mission-body .mission-dependency-count").textContent, "已选 2 个");
+  assert.equal(dependencyCheckboxes(harness).find((box) => box.value === "dep-1").checked, true);
+
+  searchDependencies(harness, "alpha");
+  assert.equal(dependencyCheckboxes(harness).length, 1);
+  assert.equal(dependencyCheckboxes(harness)[0].value, "dep-1");
+  assert.equal(harness.document.querySelector("#mission-body .mission-dependency-count").textContent, "已选 2 个");
+
+  harness.field("title").value = "Dependency publish";
+  harness.field("requirement").value = "req";
+  harness.field("criteria").value = "criteria";
+  (await harness.button("发布")).click();
+  await waitFor(() => posts.length === 1, "发布请求未发送");
+  assert.deepEqual(posts[0].dependencyIds, ["dep-1", "dep-100"]);
+  assert.ok(!posts[0].dependencyIds.includes("dep-2"));
+});
+
+test("应用草稿后清空已勾选前置、清空查询并回到未过滤第一页", async (t) => {
+  const missions = Array.from({ length: 10 }, (_, index) =>
+    publishDependency("dep-" + (index + 1), index + 1, "Mission title " + (index + 1)));
+  missions.push(publishDependency("dep-100", 100, "Mission title hundred"));
+  const draft = {
+    id: "draft-reset", version: 1, title: "Draft Reset", requirement: "draft requirement", criteria: "",
+    directory: "", branch: "", createdAt: 1, updatedAt: 20,
+  };
+  const { harness } = createPublishDependencyHarness(missions, {
+    drafts: [{ id: "draft-reset", title: "Draft Reset", updatedAt: 20 }],
+    draftDetails: { "draft-reset": draft },
+  });
+  t.after(() => harness.close());
+  await openPublishForm(harness);
+
+  dependencyCheckboxes(harness)[0].click();
+  pagerFor(harness).next.click();
+  dependencyCheckboxes(harness)[0].click();
+  searchDependencies(harness, "M#100");
+  assert.equal(harness.document.querySelector("#mission-body .mission-dependency-count").textContent, "已选 2 个");
+
+  (await harness.button("Draft Reset")).click();
+  await waitFor(() => harness.field("title").value === "Draft Reset", "草稿未回填");
+  const search = harness.document.querySelector('#mission-body input[aria-label="查询前置 Mission"]');
+  assert.equal(search.value, "");
+  assert.equal(harness.document.querySelector("#mission-body .mission-dependency-count").textContent, "已选 0 个");
+  assert.equal(dependencyCheckboxes(harness).length, 10);
+  assert.ok(dependencyCheckboxes(harness).every((box) => !box.checked));
+  const pager = pagerFor(harness);
+  assert.equal(pager.container.hidden, false);
+  assert.match(pager.info(), /第\s*1\s*\/\s*2\s*页/);
+  assert.equal(pager.prev.disabled, true);
+  assert.equal(pager.next.disabled, false);
+});
